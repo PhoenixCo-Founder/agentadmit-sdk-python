@@ -213,3 +213,23 @@ def test_revoke_succeeds_and_revokes_locally(aa_app, monkeypatch):
     assert resp.status_code == 200
     assert resp.get_json()["revoked"] is True
     aa.storage.revoke_connection.assert_called_once_with("conn_1")
+
+
+def test_revoke_passes_the_signed_receipt_through(aa_app, monkeypatch):
+    aa, client = aa_app
+    monkeypatch.setattr(fi.httpx, "post", lambda *a, **k: httpx.Response(
+        200, json={"revoked": True, "revocation_receipt": "aaa.bbb.ccc", "other": "x"}))
+
+    resp = client.delete(f"{aa.config.route_prefix}/connections/conn_1")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"revoked": True, "connection_id": "conn_1", "revocation_receipt": "aaa.bbb.ccc"}
+
+
+def test_revoke_answer_unchanged_on_hosted_404(aa_app, monkeypatch):
+    aa, client = aa_app
+    monkeypatch.setattr(fi.httpx, "post", lambda *a, **k: httpx.Response(
+        404, json={"revocation_receipt": "should.not.pass"}))
+
+    resp = client.delete(f"{aa.config.route_prefix}/connections/conn_1")
+    assert resp.get_json() == {"revoked": True, "connection_id": "conn_1"}
+

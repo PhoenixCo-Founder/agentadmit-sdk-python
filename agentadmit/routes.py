@@ -33,12 +33,21 @@ from agentadmit.models import (
     GenerateTokenResponse,
     RevokeRequest,
     RevokeResponse,
+    revocation_receipt_fields,
     TokenExchangeRequest,
 )
 
 logger = logging.getLogger(__name__)
 
 from agentadmit._version import __version__ as AGENTADMIT_VERSION
+
+
+def _hosted_json(resp):
+    """Body of a hosted answer as JSON, or None when it is not JSON."""
+    try:
+        return resp.json()
+    except ValueError:
+        return None
 
 
 def _call_hosted_service(method: str, path: str, json: dict = None, timeout: float = 10.0, authenticated: bool = True) -> httpx.Response:
@@ -469,6 +478,11 @@ def create_agentadmit_router(
                 pass
 
             logger.info("Connection revoked by agent via hosted service: %s reason=%s", conn_id, reason)
+            # A signed revocation receipt from the hosted answer, when present,
+            # goes back to whoever revoked; with none, the answer is as before.
+            receipt = revocation_receipt_fields(_hosted_json(resp)) if 200 <= resp.status_code < 300 else {}
+            if receipt:
+                return {"revoked": True, "connection_id": conn_id, **receipt}
             return RevokeResponse(revoked=True, connection_id=conn_id)
         else:
             raise HTTPException(
@@ -513,6 +527,9 @@ def create_agentadmit_router(
 
         storage.revoke_connection(connection_id)
         logger.info("Connection revoked by user via hosted service: %s reason=%s", connection_id, reason)
+        receipt = revocation_receipt_fields(_hosted_json(resp)) if 200 <= resp.status_code < 300 else {}
+        if receipt:
+            return {"revoked": True, "connection_id": connection_id, **receipt}
         return RevokeResponse(revoked=True, connection_id=connection_id)
 
     # ── List connections (user-authenticated) ────────────────────────────────

@@ -28,7 +28,7 @@ from flask import Blueprint, Flask, g, jsonify, make_response, request
 
 from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _report_outcome_from_status, _request_attestation, presence_verified
 from agentadmit.config import load_config, get_config, get_scope_metadata, get_duration_options, get_tier_limits
-from agentadmit.models import AppAttestedPresence
+from agentadmit.models import AppAttestedPresence, revocation_receipt_fields
 from agentadmit.storage import create_storage, StorageBackend
 from agentadmit.exceptions import ConfigurationError, IntrospectionUnavailableError, RateLimitError, VerifyRefusedError, verify_refused_error
 
@@ -643,7 +643,15 @@ class AgentAdmitFlask:
                     "error_description": "Authorization service could not revoke the connection. Try again.",
                 }), 502
             aa.storage.revoke_connection(connection_id)
-            return jsonify({"revoked": True, "connection_id": connection_id})
+            # A signed revocation receipt from the hosted answer, when present,
+            # goes back to the person who revoked; absent fields stay absent.
+            receipt = {}
+            if 200 <= resp.status_code < 300:
+                try:
+                    receipt = revocation_receipt_fields(resp.json())
+                except ValueError:
+                    receipt = {}
+            return jsonify({"revoked": True, "connection_id": connection_id, **receipt})
 
         @bp.route("/durations", methods=["GET"])
         def durations():
