@@ -282,6 +282,20 @@ class RevokeRequest(BaseModel):
     reason: Optional[str] = Field(default="user_requested", description="Reason for revocation")
 
 
+def revocation_receipt_fields(data) -> dict:
+    """The signed revocation receipt fields of a hosted revoke answer, and only
+    those: ``revocation_receipt`` (a compact JWS, a signed record of when the
+    app revoked the agent's access) or ``revocation_receipt_unavailable`` (why
+    none was issued). Non-string values are dropped, never passed on."""
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: data[key]
+        for key in ("revocation_receipt", "revocation_receipt_unavailable")
+        if isinstance(data.get(key), str) and data[key]
+    }
+
+
 class RevokeResponse(BaseModel):
     """Response for POST /agentadmit/revoke and DELETE /agentadmit/connections/{id}"""
     revoked: bool = Field(..., description="Whether the connection was successfully revoked")

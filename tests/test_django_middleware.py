@@ -137,3 +137,36 @@ def test_generate_token_presence_hook_denial_blocks_hosted_mint(monkeypatch):
     hosted_post.assert_not_called()
     storage.store_connection.assert_not_called()
     storage.store_connection.assert_not_called()
+
+
+def _revoke_view_setup(monkeypatch, hosted_response):
+    import json as _json
+    import httpx
+    fake_config = SimpleNamespace(agentadmit_api_url="https://agentadmit.example",
+                                  api_key="aa_test_key", app_id="app_test",
+                                  user_lookup_field="user_id")
+    storage = MagicMock()
+    storage.get_connection.return_value = {"connection_id": "conn_1", "user_id": "u1", "status": "active"}
+    monkeypatch.setattr(di, "_init", lambda: None)
+    monkeypatch.setattr(di, "_config", fake_config)
+    monkeypatch.setattr(di, "_storage", storage)
+    monkeypatch.setattr(di, "_get_current_user", lambda request: {"user_id": "u1"})
+    monkeypatch.setattr(di.httpx, "post", lambda *a, **k: hosted_response)
+    response = di.delete_connection_view(SimpleNamespace(method="DELETE", META={}), "conn_1")
+    return response.status_code, _json.loads(response.content), storage
+
+
+def test_revoke_view_passes_the_signed_receipt_through(monkeypatch):
+    import httpx
+    status, body, storage = _revoke_view_setup(monkeypatch, httpx.Response(
+        200, json={"revoked": True, "revocation_receipt": "aaa.bbb.ccc", "other": "x"}))
+    assert status == 200
+    assert body == {"revoked": True, "connection_id": "conn_1", "revocation_receipt": "aaa.bbb.ccc"}
+    storage.revoke_connection.assert_called_once_with("conn_1")
+
+
+def test_revoke_view_answer_unchanged_without_a_receipt(monkeypatch):
+    import httpx
+    status, body, _ = _revoke_view_setup(monkeypatch, httpx.Response(200, text="not json"))
+    assert body == {"revoked": True, "connection_id": "conn_1"}
+

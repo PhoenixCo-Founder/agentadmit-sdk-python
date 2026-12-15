@@ -44,11 +44,12 @@ def revoke_app(monkeypatch):
     }
     monkeypatch.setattr(routes_mod, "_get_storage", lambda: storage)
 
-    hosted = {"status": 200, "calls": 0}
+    hosted = {"status": 200, "calls": 0, "body": None}
 
     def fake_hosted(method, path, json=None, timeout=10.0, authenticated=True):
         hosted["calls"] += 1
-        return httpx.Response(hosted["status"], json={"ok": hosted["status"] < 300})
+        body = hosted["body"] if hosted["body"] is not None else {"ok": hosted["status"] < 300}
+        return httpx.Response(hosted["status"], json=body)
 
     monkeypatch.setattr(routes_mod, "_call_hosted_service", fake_hosted)
 
@@ -98,3 +99,36 @@ def test_hosted_404_still_revokes_locally(revoke_app):
     assert resp.status_code == 200
     assert resp.json()["revoked"] is True
     storage.revoke_connection.assert_called_once_with("conn_1")
+
+
+def test_revoke_passes_the_signed_receipt_through(revoke_app):
+    client, path, storage, hosted = revoke_app
+    hosted["status"] = 200
+    hosted["body"] = {"ok": True, "revocation_receipt": "aaa.bbb.ccc", "other": "not passed"}
+
+    resp = client.delete(path)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"revoked": True, "connection_id": "conn_1", "revocation_receipt": "aaa.bbb.ccc"}
+
+
+def test_revoke_passes_receipt_unavailable_through(revoke_app):
+    client, path, storage, hosted = revoke_app
+    hosted["status"] = 200
+    hosted["body"] = {"ok": True, "revocation_receipt_unavailable": "ledger_write_failed"}
+
+    body = client.delete(path).json()
+
+    assert "revocation_receipt" not in body
+    assert body["revocation_receipt_unavailable"] == "ledger_write_failed"
+
+
+def test_revoke_answer_unchanged_without_a_receipt(revoke_app):
+    client, path, storage, hosted = revoke_app
+    hosted["status"] = 200
+    hosted["body"] = {"ok": True, "revocation_receipt": {"not": "a string"}}
+    assert client.delete(path).json() == {"revoked": True, "connection_id": "conn_1"}
+
+    hosted["status"] = 404
+    hosted["body"] = {"error": "not_found", "revocation_receipt": "should.not.pass"}
+    assert client.delete(path).json() == {"revoked": True, "connection_id": "conn_1"}
