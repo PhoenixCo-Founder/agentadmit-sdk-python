@@ -551,3 +551,32 @@ def test_summary_only_route_parses_the_body_once(hosted, monkeypatch):
     calls.clear()
     _post(_client(action_summary=lambda b, req: "Pay an invoice", action_money=USD))
     assert len(calls) == 1  # a plain money value needs no parse
+
+
+# --- second read 5 ------------------------------------------------------
+
+def test_a_proxy_that_raises_on_its_class_is_the_fixed_error(hosted):
+    class Proxy:
+        @property
+        def __class__(self):
+            raise HTTPException(status_code=418, detail="proxy internals for invoice inv_1")
+
+        def __call__(self, body, request):
+            return USD
+
+    r = _post(_client(action_money=Proxy()))
+    assert r.status_code == 500
+    assert r.json()["detail"]["error_description"] == ActionMoneyOptionError("threw").message
+    assert "inv_1" not in r.text
+    assert hosted["bodies"] == []
+
+
+def test_a_member_that_raises_on_its_class_is_the_fixed_error():
+    class Odd:
+        @property
+        def __class__(self):
+            raise RuntimeError("customer 77")
+
+    with pytest.raises(ActionMoneyOptionError) as info:
+        _read_action_money({"amount": Odd(), "currency": "USD"}, None, None, False)
+    assert info.value.reason == "threw"

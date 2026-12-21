@@ -320,7 +320,7 @@ def _close_if_coroutine(value) -> None:
         value.close()
 
 
-def _read_action_money(option, body, request, has_request: bool):
+def _read_action_money(option, body, request, has_request: bool, body_parser=None):
     """Read the ``action_money`` option once, in one protected step (1.17.0).
 
     Returns ``None`` for an action without money, else the tuple
@@ -329,7 +329,9 @@ def _read_action_money(option, body, request, has_request: bool):
     try, so an app exception becomes the fixed :class:`ActionMoneyOptionError`
     with the exception on ``cause``. Only a ``None`` result means "this action
     has no money"; anything else that is not a mapping with an amount and a
-    currency fails the call before verify is called.
+    currency fails the call before verify is called. ``body_parser`` (the
+    dependency's lazy parse of the request body) is called only for a
+    callable option, inside the same step; the value checks run there too.
     """
     if option is None:
         return None
@@ -341,7 +343,7 @@ def _read_action_money(option, body, request, has_request: bool):
                 failure = "no_request"
                 money = None
             else:
-                money = option(body, request)
+                money = option(body_parser() if body_parser is not None else body, request)
         else:
             money = option
         if failure is None:
@@ -363,16 +365,16 @@ def _read_action_money(option, body, request, has_request: bool):
                 _close_if_coroutine(currency)
                 payee = money.get("payee")
                 _close_if_coroutine(payee)
+                if amount is None or currency is None:
+                    failure = "missing"
+                elif not _json_keeps_value(amount) or not _json_keeps_value(currency) or (
+                    payee is not None and not _json_keeps_value(payee)
+                ):
+                    failure = "bad_value"
     except Exception as exc:
         raise ActionMoneyOptionError("threw", exc) from exc
     if failure is not None:
         raise ActionMoneyOptionError(failure)
-    if amount is None or currency is None:
-        raise ActionMoneyOptionError("missing")
-    if not _json_keeps_value(amount) or not _json_keeps_value(currency) or (
-        payee is not None and not _json_keeps_value(payee)
-    ):
-        raise ActionMoneyOptionError("bad_value")
     # Passed as given (no strip, no slice, no conversion).
     return (amount, currency, payee)
 
@@ -1174,8 +1176,10 @@ def require_scope(
                     summary = summary.strip()[:_SUMMARY_MAX]
             # Read once, before verify; a failure is HTTP 500 and verify is
             # not called (1.17.0).
-            money_body = _parse_json_body(raw) if callable(action_money) and not isinstance(action_money, Mapping) else None
-            money = _read_action_money(action_money, money_body, request, request is not None)
+            money = _read_action_money(
+                action_money, None, request, request is not None,
+                body_parser=lambda: _parse_json_body(raw),
+            )
             # Verification is synchronous (httpx.post, sleeps on 429): run it
             # and the access log in the threadpool so this async dependency
             # never blocks the event loop (1.17.0).
