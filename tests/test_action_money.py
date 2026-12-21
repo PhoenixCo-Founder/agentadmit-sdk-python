@@ -396,14 +396,26 @@ def test_flask_and_django_share_the_refusal_reader():
 
 # --- second read 1 ------------------------------------------------------
 
-@pytest.mark.parametrize("value", [10 ** 5000, "Alex \ud800"], ids=["huge_int", "lone_surrogate"])
-def test_values_the_json_encoder_refuses_are_bad_value(value):
+def _huge_int():
+    import sys
+    limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+    if not limit:
+        pytest.skip("integer digit limit disabled")
+    return 10 ** (limit + 1)
+
+
+@pytest.mark.parametrize("kind", ["huge_int", "lone_surrogate"])
+def test_values_the_json_encoder_refuses_are_bad_value(monkeypatch, kind):
+    value = _huge_int() if kind == "huge_int" else "Alex \ud800"
+    posts = []
+    monkeypatch.setattr(auth_mod.httpx, "post", lambda *a, **k: posts.append(1))
     with pytest.raises(ActionMoneyOptionError) as info:
         _read_action_money({"amount": "1.00", "currency": "USD", "payee": value}, None, None, False)
     assert info.value.reason == "bad_value"
     with pytest.raises(ActionMoneyOptionError):
         _introspect_with_retry("https://x/api/v1/verify", "ag_at_t", "app", "key",
                                action_amount="1.00", action_currency="USD", action_payee=value)
+    assert posts == []
 
 
 def test_a_body_that_cannot_be_read_stops_a_money_route(hosted):
@@ -466,3 +478,53 @@ def test_verification_does_not_block_the_event_loop(monkeypatch):
 
     assert asyncio.run(run()) == (200, 200)
     assert seen["other_ran_during_verify"] is True
+
+
+# --- second read 2 ------------------------------------------------------
+
+def test_a_summary_callback_that_edits_the_body_cannot_change_the_money(hosted):
+    def summary(body, request):
+        body.pop("payee_name")
+        body["amount_text"] = "1.00"
+        raise RuntimeError("after editing")
+
+    client = _client(
+        action_summary=summary,
+        action_money=lambda body, request: {
+            "amount": body["amount_text"], "currency": "USD", "payee": body.get("payee_name"),
+        },
+    )
+    r = _post(client, {"amount_text": "50.00", "payee_name": "Alex Rivera"})
+    assert r.status_code == 200
+    sent = hosted["bodies"][0]
+    assert (sent["action_amount"], sent["action_payee"]) == ("50.00", "Alex Rivera")
+
+
+def test_cache_tells_apart_values_the_app_calls_equal(hosted):
+    class Loose(str):
+        def __eq__(self, other):
+            return isinstance(other, str) and str.lower(self) == str.lower(other)
+
+        def __hash__(self):
+            return hash(str.lower(self))
+
+    request = SimpleNamespace(state=SimpleNamespace(), headers={}, url=SimpleNamespace(path="/p"), method="POST")
+    creds = SimpleNamespace(credentials="ag_at_tok")
+    for payee in (Loose("Alex"), Loose("ALEX"), Loose("ALEX")):
+        auth_mod._authenticate_agent(creds, request=request, scope_used="write:payments", action_money=("50.00", "USD", payee))
+    assert [b["action_payee"] for b in hosted["bodies"]] == ["Alex", "ALEX"]  # the repeat is cached
+
+
+@pytest.mark.parametrize("money", [
+    {"action_amount": "50.00"},
+    {"action_currency": "USD"},
+    {"action_payee": "Alex"},
+    {"action_amount": "50.00", "action_payee": "Alex"},
+])
+def test_wire_helper_refuses_incomplete_money(monkeypatch, money):
+    posts = []
+    monkeypatch.setattr(auth_mod.httpx, "post", lambda *a, **k: posts.append(1))
+    with pytest.raises(ActionMoneyOptionError) as info:
+        _introspect_with_retry("https://x/api/v1/verify", "ag_at_t", "app", "key", **money)
+    assert info.value.reason == "missing"
+    assert posts == []

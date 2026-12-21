@@ -147,6 +147,8 @@ def _introspect_with_retry(
     for value in money:
         if value is not None and not _json_keeps_value(value):
             raise ActionMoneyOptionError("bad_value")
+    if any(v is not None for v in money) and (action_amount is None or action_currency is None):
+        raise ActionMoneyOptionError("missing")
     if action_amount is not None:
         payload["action_amount"] = action_amount
     if action_currency is not None:
@@ -285,6 +287,31 @@ def _json_keeps_value(value) -> bool:
     except (ValueError, TypeError, UnicodeError):
         return False
     return True
+
+
+def _parse_json_body(raw: bytes):
+    """A fresh parse of the request body (JSON when possible, else None)."""
+    if not raw:
+        return None
+    try:
+        return _json.loads(raw)
+    except Exception:
+        return None
+
+
+def _money_cache_key(action_money: Optional[tuple]):
+    """The money part of the per-request cache key, by exact wire value (1.17.0).
+
+    Keyed by the JSON encoding, never by the app's own equality, so two values
+    that compare equal but send different text (a str subclass with its own
+    ``__eq__``, ``50`` and ``"50"``) never share a verdict.
+    """
+    if action_money is None:
+        return None
+    return tuple(
+        None if v is None else _json.dumps(v, ensure_ascii=False, allow_nan=False)
+        for v in action_money
+    )
 
 
 def _close_if_coroutine(value) -> None:
@@ -791,7 +818,7 @@ def _authenticate_agent(
     action_attestation_id = _request_attestation(request)
     # ``action_money`` is the tuple already read by ``_read_action_money``
     # (1.17.0); a call with other money never shares a cached verdict.
-    cache_key = (token, scope_used, bool(consent_first), action_attestation_id, request_digest, action_summary, action_money)
+    cache_key = (token, scope_used, bool(consent_first), action_attestation_id, request_digest, action_summary, _money_cache_key(action_money))
     if request is not None:
         try:
             cache = getattr(request.state, "_agentadmit_ctx_cache", None)
@@ -1105,7 +1132,6 @@ def require_scope(
             response: Response = None,
         ) -> dict:
             raw = b""
-            body = None
             if request is not None:
                 try:
                     raw = await request.body()  # Starlette caches; the handler still sees it
@@ -1121,16 +1147,12 @@ def require_scope(
                             },
                         )
                     raw = b""
-                if raw:
-                    try:
-                        import json as _json
-                        body = _json.loads(raw)
-                    except Exception:
-                        body = None
             summary = None
             if action_summary is not None:
                 try:
-                    summary = action_summary(body, request)
+                    # Each callback gets a parse of its own (1.17.0): a summary
+                    # callback that edits the dict cannot change the money.
+                    summary = action_summary(_parse_json_body(raw), request)
                 except Exception:
                     summary = None
                 if not isinstance(summary, str) or not summary.strip():
@@ -1139,7 +1161,7 @@ def require_scope(
                     summary = summary.strip()[:_SUMMARY_MAX]
             # Read once, before verify; a failure is HTTP 500 and verify is
             # not called (1.17.0).
-            money = _read_action_money(action_money, body, request, request is not None)
+            money = _read_action_money(action_money, _parse_json_body(raw), request, request is not None)
             # Verification is synchronous (httpx.post, sleeps on 429): run it
             # and the access log in the threadpool so this async dependency
             # never blocks the event loop (1.17.0).

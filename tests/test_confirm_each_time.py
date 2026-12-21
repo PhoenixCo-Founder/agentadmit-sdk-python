@@ -348,7 +348,7 @@ def test_flask_confirmation_required_is_typed_and_returns_403_with_link(monkeypa
     def fake_introspect(url, token, app_id, api_key, **kwargs):
         return httpx.Response(
             200,
-            json={"active": True, "error": "confirmation_required", "confirmation": CONFIRMATION},
+            json={"active": True, "error": "confirmation_required", "confirmation": {**CONFIRMATION, "amount": "50.00", "currency": "USD", "payee": "Alex Rivera"}},
             request=httpx.Request("POST", url),
         )
 
@@ -377,6 +377,8 @@ def test_flask_confirmation_required_is_typed_and_returns_403_with_link(monkeypa
     body = res.get_json()
     assert body["error"] == "confirmation_required"
     assert body["confirmation"]["action_session_id"] == "asess_abc"
+    # 1.17.0: the shared reader keeps the amount, currency and payee.
+    assert (body["confirmation"]["amount"], body["confirmation"]["currency"], body["confirmation"]["payee"]) == ("50.00", "USD", "Alex Rivera")
 
 
 def test_django_confirmation_required_is_typed_and_returns_403_with_link(monkeypatch):
@@ -394,7 +396,7 @@ def test_django_confirmation_required_is_typed_and_returns_403_with_link(monkeyp
 
     def fake_introspect(*args, **kwargs):
         seen.update(kwargs)
-        return httpx.Response(200, json={"active": True, "error": "confirmation_required", "confirmation": CONFIRMATION})
+        return httpx.Response(200, json={"active": True, "error": "confirmation_required", "confirmation": {**CONFIRMATION, "amount": "50.00", "currency": "USD", "payee": "Alex Rivera"}})
 
     monkeypatch.setattr(di, "_introspect_with_retry", fake_introspect)
     monkeypatch.setattr(di, "_init", lambda: None)
@@ -423,6 +425,8 @@ def test_django_confirmation_required_is_typed_and_returns_403_with_link(monkeyp
     body = _json.loads(resp.content)
     assert body["error"] == "confirmation_required"
     assert body["confirmation"]["action_session_id"] == "asess_abc"
+    # 1.17.0: the shared reader keeps the amount, currency and payee.
+    assert (body["confirmation"]["amount"], body["confirmation"]["currency"], body["confirmation"]["payee"]) == ("50.00", "USD", "Alex Rivera")
 
 
 def test_public_exports():
