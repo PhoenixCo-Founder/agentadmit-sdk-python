@@ -470,6 +470,11 @@ round trip. It sets the hosted `consent_first` guard so a denied caller class
 cannot learn scope state. Custom consent gates can use the equivalent public
 form: `get_agentadmit_user(credentials, request=request,
 scope_used="read:orders", consent_first=True)`.
+Those keywords (`scope_used`, `consent_first`, `request_digest`,
+`action_summary`) are set only by your code in a direct call: under
+`Depends(get_agentadmit_user)` they are never read from the request, so an
+agent cannot set them through the query string (1.17.0; earlier versions
+exposed them as query parameters).
 
 The SDK also fails closed on per-call refusals: when the hosted service answers
 that the token is valid but THIS call is refused (`insufficient_scope`,
