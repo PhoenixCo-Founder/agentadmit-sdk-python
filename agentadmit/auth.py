@@ -8,6 +8,7 @@ All app-specific references removed — works with any FastAPI app.
 """
 
 import inspect
+import json as _json
 import logging
 import math
 import random
@@ -20,6 +21,7 @@ import httpx
 import jwt
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.concurrency import run_in_threadpool
 
 from agentadmit.config import get_config
 from agentadmit.keys import load_public_key
@@ -266,10 +268,23 @@ _SUMMARY_MAX = 200
 
 
 def _json_keeps_value(value) -> bool:
-    """A value JSON sends unchanged: a string, a bool, an int or a finite float (1.17.0)."""
-    if isinstance(value, (str, bool, int)):
-        return True
-    return isinstance(value, float) and math.isfinite(value)
+    """A value JSON sends unchanged: a string, a bool, an int or a finite float (1.17.0).
+
+    Also encoded the way httpx encodes the verify body (``ensure_ascii=False``,
+    ``allow_nan=False``, UTF-8), so a value the encoder would refuse (an int
+    past Python's digit limit, a string with a lone surrogate) is refused here
+    as ``bad_value`` instead of failing later as an untyped error.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return False
+    elif not isinstance(value, (str, bool, int)):
+        return False
+    try:
+        _json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError, UnicodeError):
+        return False
+    return True
 
 
 def _close_if_coroutine(value) -> None:
@@ -333,6 +348,9 @@ def _read_action_money(option, body, request, has_request: bool):
         raise ActionMoneyOptionError("bad_value")
     # Passed as given (no strip, no slice, no conversion).
     return (amount, currency, payee)
+
+#: What the agent is told when a money route could not read its own body (1.17.0).
+BODY_UNREADABLE_DESCRIPTION = "The request body could not be read, so the call was not sent."
 
 #: Request header an agent sets on its retry after the human confirmed.
 ACTION_ATTESTATION_HEADER = "x-agentadmit-action-attestation"
@@ -1092,6 +1110,16 @@ def require_scope(
                 try:
                     raw = await request.body()  # Starlette caches; the handler still sees it
                 except Exception:
+                    if action_money is not None:
+                        # 1.17.0: a money route never goes to verify without
+                        # the digest of the body it is about to act on.
+                        raise HTTPException(
+                            status_code=500,
+                            detail={
+                                "error": "server_error",
+                                "error_description": BODY_UNREADABLE_DESCRIPTION,
+                            },
+                        )
                     raw = b""
                 if raw:
                     try:
@@ -1112,7 +1140,11 @@ def require_scope(
             # Read once, before verify; a failure is HTTP 500 and verify is
             # not called (1.17.0).
             money = _read_action_money(action_money, body, request, request is not None)
-            agent_ctx = _authenticate_agent(
+            # Verification is synchronous (httpx.post, sleeps on 429): run it
+            # and the access log in the threadpool so this async dependency
+            # never blocks the event loop (1.17.0).
+            agent_ctx = await run_in_threadpool(
+                _authenticate_agent,
                 credentials,
                 request=request,
                 scope_used=scope,
@@ -1120,7 +1152,7 @@ def require_scope(
                 action_summary=summary,
                 action_money=money,
             )
-            agent_ctx = _finish_scope_check(agent_ctx, scope)
+            agent_ctx = await run_in_threadpool(_finish_scope_check, agent_ctx, scope)
             if report_outcome:
                 _mark_outcome_report(request, agent_ctx.get("audit_row_id"))
             return agent_ctx

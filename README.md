@@ -586,7 +586,7 @@ async def pay(
         action_money=lambda body, request: {
             "amount": body["amount_text"],  # "50.00"
             "currency": body["currency"],   # "USD"
-            "payee": body["payee_name"],    # "Alex Rivera" (optional)
+            "payee": body.get("payee_name"),  # "Alex Rivera" (optional)
         },
     )),
 ):
@@ -814,7 +814,7 @@ The AgentAdmit Python SDK runs server-side and does not interact with app stores
 - Manages connection lifecycle (create, revoke, audit) using your configured storage backend (MongoDB or in-memory)
 
 ### What the SDK does NOT do
-- Does not transmit raw end-user PII (such as name, email, or device identifiers) - each introspection request sends the opaque access token and your API key
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what your app passes for a confirm-each-time action: the `action_summary` text and, with `action_money`, the amount, currency and payee. A payee is often a person's name, and the hosted service stores these values with the confirmation
 - Does not perform passive background telemetry or analytics - network calls occur only during active token validation
 
 ### What the AgentAdmit hosted service records

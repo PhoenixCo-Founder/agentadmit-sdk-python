@@ -392,3 +392,77 @@ def test_flask_and_django_share_the_refusal_reader():
         {"active": True, "error": "confirmation_declined", "declined": {**DECLINED, **USD}}, "write:payments"
     )
     assert payload["declined"]["amount"] == "50.00" and payload["declined"]["payee"] == "Alex Rivera"
+
+
+# --- second read 1 ------------------------------------------------------
+
+@pytest.mark.parametrize("value", [10 ** 5000, "Alex \ud800"], ids=["huge_int", "lone_surrogate"])
+def test_values_the_json_encoder_refuses_are_bad_value(value):
+    with pytest.raises(ActionMoneyOptionError) as info:
+        _read_action_money({"amount": "1.00", "currency": "USD", "payee": value}, None, None, False)
+    assert info.value.reason == "bad_value"
+    with pytest.raises(ActionMoneyOptionError):
+        _introspect_with_retry("https://x/api/v1/verify", "ag_at_t", "app", "key",
+                               action_amount="1.00", action_currency="USD", action_payee=value)
+
+
+def test_a_body_that_cannot_be_read_stops_a_money_route(hosted):
+    from fastapi import Request
+
+    app = FastAPI()
+    handled = []
+
+    async def eat(request: Request):
+        async for _ in request.stream():  # consumes the stream without caching it
+            pass
+
+    @app.post("/api/payments")
+    def pay(_=Depends(eat), ctx=Depends(require_scope("write:payments", action_money=USD))):
+        handled.append(ctx)
+        return {"ok": True}
+
+    r = _post(TestClient(app, raise_server_exceptions=False))
+    assert r.status_code == 500
+    assert r.json()["detail"] == {"error": "server_error", "error_description": auth_mod.BODY_UNREADABLE_DESCRIPTION}
+    assert hosted["bodies"] == [] and handled == []
+
+
+def test_verification_does_not_block_the_event_loop(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(auth_mod, "get_config", _fake_config)
+    monkeypatch.setattr(auth_mod, "_get_storage", lambda: MemoryStorage())
+    monkeypatch.setattr(auth_mod, "log_agent_access", lambda **kw: None)
+    other_ran = threading.Event()
+    seen = {}
+
+    def slow_post(url, headers=None, json=None, timeout=None):
+        # Waits for the unrelated request; if the event loop were blocked by
+        # this call, that request could not run and the wait would time out.
+        seen["other_ran_during_verify"] = other_ran.wait(timeout=3)
+        return httpx.Response(200, json=OK, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(auth_mod.httpx, "post", slow_post)
+    app = FastAPI()
+
+    @app.post("/api/payments")
+    def pay(ctx=Depends(require_scope("write:payments", action_money=USD))):
+        return {"ok": True}
+
+    @app.get("/health")
+    async def health():
+        other_ran.set()
+        return {"ok": True}
+
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            pay_task = asyncio.ensure_future(client.post(
+                "/api/payments", json={"invoice": "inv_1"}, headers={"Authorization": "Bearer ag_at_tok"}))
+            await asyncio.sleep(0.05)
+            health = await client.get("/health")
+            pay = await pay_task
+        return pay.status_code, health.status_code
+
+    assert asyncio.run(run()) == (200, 200)
+    assert seen["other_ran_during_verify"] is True
