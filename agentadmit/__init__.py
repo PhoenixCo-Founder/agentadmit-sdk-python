@@ -64,6 +64,8 @@ from agentadmit.exceptions import (
     VerifyRefusedError,
     ConfirmationRequiredError,
     ConfirmationDeclinedError,
+    ActionMoneyOptionError,
+    ActionFieldsRejectedError,
     OwnerLinkError,
 )
 
@@ -127,5 +129,7 @@ __all__ = [
     "VerifyRefusedError",
     "ConfirmationRequiredError",
     "ConfirmationDeclinedError",
+    "ActionMoneyOptionError",
+    "ActionFieldsRejectedError",
     "OwnerLinkError",
 ]

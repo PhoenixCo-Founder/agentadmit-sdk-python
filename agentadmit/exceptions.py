@@ -188,3 +188,79 @@ def verify_refused_error(payload: dict) -> VerifyRefusedError:
             status if isinstance(status, str) else None,
         )
     return VerifyRefusedError(code, payload)
+
+
+# Amount, currency and payee (1.17.0). Both errors are also FastAPI
+# ``HTTPException``s with status 500 ``server_error``: the problem is the
+# app's own action field, never the agent's token, and an existing
+# ``except HTTPException`` (what the verify path raised for a hosted 400
+# before) still catches them.
+from fastapi import HTTPException as _HTTPException  # noqa: E402
+
+#: Fixed messages: an exception from the app's own ``action_money`` function
+#: (which can hold invoice or customer details) never reaches the agent; it is
+#: kept on ``cause`` (and ``__cause__``) for the app's own logs.
+ACTION_MONEY_OPTION_MESSAGES = {
+    "threw": "The app could not give the amount for this action, so the call was not sent.",
+    "async": "The app gave the amount for this action from an async function, which the SDK does not wait for, so the call was not sent.",
+    "not_object": "The app gave the amount for this action in a shape the SDK does not accept, so the call was not sent.",
+    "missing": "The app gave the money of this action without an amount or a currency, so the call was not sent.",
+    "no_request": "The app gave the amount for this action as a function, but there was no request to call it on, so the call was not sent.",
+    "bad_value": "The app gave an amount, currency or payee of a kind that cannot be sent unchanged, so the call was not sent.",
+}
+
+
+class ActionMoneyOptionError(AgentAdmitError, _HTTPException):
+    """The app's ``action_money`` option failed (1.17.0).
+
+    ``reason`` is ``threw`` (the function raised), ``async`` (it returned an
+    awaitable, which the SDK does not wait for), ``not_object`` (not a
+    mapping), ``missing`` (no amount or no currency), ``no_request`` (a
+    function with no request to call it on) or ``bad_value`` (a value JSON
+    would drop or change). The call is not sent without the money, because a
+    money field the app meant to have signed must never vanish.
+    """
+
+    def __init__(self, reason: str, cause: Optional[BaseException] = None):
+        message = ACTION_MONEY_OPTION_MESSAGES[reason]
+        AgentAdmitError.__init__(self, message)
+        _HTTPException.__init__(
+            self,
+            status_code=500,
+            detail={"error": "server_error", "error_description": message},
+        )
+        self.reason = reason
+        self.cause = cause
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+
+class ActionFieldsRejectedError(AgentAdmitError, _HTTPException):
+    """The hosted service refused the form of an action field (1.17.0).
+
+    HTTP 400 ``invalid_request`` with an ``invalid_fields`` list, for example
+    an amount with the wrong number of decimals for its currency. The fields
+    are stored and shown exactly as sent, so nothing is corrected: fix the
+    value in the app. The agent's token was never looked at, so this is not
+    an invalid-token condition; the FastAPI dependency answers HTTP 500
+    ``server_error``.
+    """
+
+    def __init__(self, invalid_fields: list, description: Optional[str] = None):
+        message = "The authorization service refused action field(s) " + ", ".join(invalid_fields)
+        if description:
+            message += f": {description}"
+        AgentAdmitError.__init__(self, message)
+        _HTTPException.__init__(
+            self,
+            status_code=500,
+            detail={"error": "server_error", "error_description": message},
+        )
+        self.invalid_fields = list(invalid_fields)
+        self.description = description
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
