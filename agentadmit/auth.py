@@ -15,7 +15,7 @@ import random
 import time
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Callable, Optional
+from typing import Annotated, Callable, Optional
 
 import httpx
 import jwt
@@ -740,13 +740,23 @@ def parse_action_confirmation(raw) -> Optional[dict]:
 # get_agentadmit_user — primary agent token validation
 # ---------------------------------------------------------------------------
 
+def _unset_none() -> None:
+    """Dependency that always resolves to None (never read from the request)."""
+    return None
+
+
+def _unset_false() -> bool:
+    """Dependency that always resolves to False (never read from the request)."""
+    return False
+
+
 def get_agentadmit_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     request: Request = None,
-    scope_used: Optional[str] = None,
-    consent_first: bool = False,
-    request_digest: Optional[str] = None,
-    action_summary: Optional[str] = None,
+    scope_used: Annotated[Optional[str], Depends(_unset_none)] = None,
+    consent_first: Annotated[bool, Depends(_unset_false)] = False,
+    request_digest: Annotated[Optional[str], Depends(_unset_none)] = None,
+    action_summary: Annotated[Optional[str], Depends(_unset_none)] = None,
 ) -> dict:
     """
     Validates an AgentAdmit access token (ag_at_ prefixed RS256 JWT).
@@ -765,6 +775,12 @@ def get_agentadmit_user(
     ``require_scope(..., action_summary=...)`` for the managed path). The
     agent's ``X-AgentAdmit-Action-Attestation`` header is read from
     ``request`` automatically.
+
+    Used as ``Depends(get_agentadmit_user)``, the four keywords
+    ``scope_used``, ``consent_first``, ``request_digest`` and
+    ``action_summary`` are never read from the request (1.17.0): before
+    that, FastAPI turned them into query parameters an agent could set.
+    Pass them only by calling the function directly.
 
     Returns:
         {
