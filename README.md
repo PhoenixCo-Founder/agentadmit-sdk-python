@@ -563,6 +563,71 @@ Notes:
 - Confirmation only applies when the call declares the exercised scope, which
   `require_scope` always does.
 
+### Confirm each time: amount, currency and payee
+
+When a confirm-each-time call moves money, give the SDK the amount, its
+currency and the payee with `action_money`, next to `action_summary`. The SDK
+sends them as `action_amount`, `action_currency` and `action_payee` on the
+verify call. The hosted page shows them in a block of their own above your
+summary, under the caption "Amount and payee as reported by {your app}.", and
+the amount, currency and payee the person approved are part of what their
+passkey signs. A call that is not a payment gives no `action_money`, and
+nothing about it changes.
+
+```python
+from agentadmit.auth import require_scope
+
+@app.post("/api/payments")
+async def pay(
+    payload: PaymentIn,
+    agent_ctx=Depends(require_scope(
+        "write:payments",
+        action_summary=lambda body, request: f"Pay invoice {body['invoice_id']}",
+        action_money=lambda body, request: {
+            "amount": body["amount_text"],  # "50.00"
+            "currency": body["currency"],   # "USD"
+            "payee": body["payee_name"],    # "Alex Rivera" (optional)
+        },
+    )),
+):
+    ...
+```
+
+- `action_money` is a mapping or a function `(body, request)` like
+  `action_summary`. Each value is a string in one accepted form, and the SDK
+  sends it exactly as you give it: nothing is stripped, re-cased, rounded or
+  converted, so pass `"50.00"`, not `Decimal("50.00")` or `50.0`. The
+  currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has
+  exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY,
+  `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters.
+  The App Owner Guide ("Amount, currency and payee") has the full rules.
+- A value in another form is refused by the hosted service with HTTP 400
+  `invalid_fields`. The SDK raises `ActionFieldsRejectedError`
+  (`invalid_fields`, `description`), and `require_scope` answers the agent
+  with HTTP 500 `server_error` naming the field: it is your app's value, not
+  the agent's token.
+- Return `None` for an action without money. Anything else that is not a
+  mapping with an amount and a currency fails the call with
+  `ActionMoneyOptionError` (HTTP 500 `server_error` from `require_scope`), and
+  the call is not sent: a function that raises, an `async` function (the SDK
+  does not wait for it), a value that is not a mapping, a mapping without
+  `amount` or `currency`, or a value JSON would drop or change (a `Decimal`,
+  `float("nan")`, `bytes`). Unlike a summary, the money is not left out
+  silently. The answer to the agent is a fixed sentence; the exception from
+  your function is on the error's `cause`. Both errors are `HTTPException`
+  subclasses, so an existing `except HTTPException` still catches them.
+- On the retry, give the same three values: a retry whose values differ is
+  refused with `attestation_status: "action_mismatch"`.
+- The `confirmation` and `declined` blocks carry `amount`, `currency` and
+  `payee` when the action has them, and are unchanged when it has none. This
+  holds for the Flask and Django decorators too; they take no `action_money`
+  (nor an `action_summary`), so a payment route that should show its amount
+  uses FastAPI's `require_scope`.
+- **The amount is the one you report.** AgentAdmit does not see the request
+  itself, and the fields decide nothing: whether a call needs a confirmation
+  is still the mark on the scope, and AgentAdmit sets no limit on the amount.
+  Build the values from the same payload you are about to charge.
+
 ### Confirm each time: when the user has no passkey yet
 
 A confirmation needs a passkey the user already has for your app. A user who

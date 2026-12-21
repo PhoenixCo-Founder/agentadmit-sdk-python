@@ -7,9 +7,12 @@ Generalized from TrainerTracer's agentadmit_auth.py.
 All app-specific references removed — works with any FastAPI app.
 """
 
+import inspect
 import logging
+import math
 import random
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -28,6 +31,8 @@ from agentadmit.exceptions import (
     ConfigurationError,
     RateLimitError,
     VerifyRefusedError,
+    ActionFieldsRejectedError,
+    ActionMoneyOptionError,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +90,9 @@ def _introspect_with_retry(
     action_attestation_id: Optional[str] = None,
     request_digest: Optional[str] = None,
     action_summary: Optional[str] = None,
+    action_amount=None,
+    action_currency=None,
+    action_payee=None,
 ) -> "httpx.Response":
     """
     POST to the AgentAdmit introspection endpoint with automatic 429 retry.
@@ -125,6 +133,24 @@ def _introspect_with_retry(
         payload["request_digest"] = request_digest[:_DIGEST_MAX]
     if action_summary:
         payload["action_summary"] = action_summary[:_SUMMARY_MAX]
+    # Amount, currency and payee (1.17.0): sent exactly as the app gave them;
+    # the hosted service judges the form and answers 400 invalid_fields. The
+    # shared wire boundary (also for callers of this function): a value JSON
+    # would drop or change is refused before any request, never sent as an
+    # action without money. None = not sent. The payload is built once, so
+    # every retry attempt sends the same values.
+    money = (action_amount, action_currency, action_payee)
+    for value in money:
+        _close_if_coroutine(value)
+    for value in money:
+        if value is not None and not _json_keeps_value(value):
+            raise ActionMoneyOptionError("bad_value")
+    if action_amount is not None:
+        payload["action_amount"] = action_amount
+    if action_currency is not None:
+        payload["action_currency"] = action_currency
+    if action_payee is not None:
+        payload["action_payee"] = action_payee
 
     delay = 1.0  # seconds — initial backoff
     waited = 0.0  # cumulative wait across retries
@@ -237,6 +263,76 @@ _METHOD_MAX = 20
 _ATTESTATION_MAX = 120
 _DIGEST_MAX = 128
 _SUMMARY_MAX = 200
+
+
+def _json_keeps_value(value) -> bool:
+    """A value JSON sends unchanged: a string, a bool, an int or a finite float (1.17.0)."""
+    if isinstance(value, (str, bool, int)):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _close_if_coroutine(value) -> None:
+    """Close a coroutine the SDK will refuse, so it is never left un-awaited."""
+    if inspect.iscoroutine(value):
+        value.close()
+
+
+def _read_action_money(option, body, request, has_request: bool):
+    """Read the ``action_money`` option once, in one protected step (1.17.0).
+
+    Returns ``None`` for an action without money, else the tuple
+    ``(amount, currency, payee)`` (payee may be None). Every read of app code
+    (the function call, the mapping check, each member) happens inside the
+    try, so an app exception becomes the fixed :class:`ActionMoneyOptionError`
+    with the exception on ``cause``. Only a ``None`` result means "this action
+    has no money"; anything else that is not a mapping with an amount and a
+    currency fails the call before verify is called.
+    """
+    if option is None:
+        return None
+    failure = None
+    amount = currency = payee = None
+    try:
+        if callable(option) and not isinstance(option, Mapping):
+            if not has_request:
+                failure = "no_request"
+                money = None
+            else:
+                money = option(body, request)
+        else:
+            money = option
+        if failure is None:
+            if money is None:
+                return None
+            if inspect.isawaitable(money):
+                # Refused without awaiting it; a coroutine is closed so it
+                # cannot be left un-awaited.
+                _close_if_coroutine(money)
+                failure = "async"
+            elif not isinstance(money, Mapping):
+                failure = "not_object"
+            else:
+                # Each member read once, in one pass; a coroutine member is
+                # closed as it is read (it fails below as bad_value).
+                amount = money.get("amount")
+                _close_if_coroutine(amount)
+                currency = money.get("currency")
+                _close_if_coroutine(currency)
+                payee = money.get("payee")
+                _close_if_coroutine(payee)
+    except Exception as exc:
+        raise ActionMoneyOptionError("threw", exc) from exc
+    if failure is not None:
+        raise ActionMoneyOptionError(failure)
+    if amount is None or currency is None:
+        raise ActionMoneyOptionError("missing")
+    if not _json_keeps_value(amount) or not _json_keeps_value(currency) or (
+        payee is not None and not _json_keeps_value(payee)
+    ):
+        raise ActionMoneyOptionError("bad_value")
+    # Passed as given (no strip, no slice, no conversion).
+    return (amount, currency, payee)
 
 #: Request header an agent sets on its retry after the human confirmed.
 ACTION_ATTESTATION_HEADER = "x-agentadmit-action-attestation"
@@ -528,7 +624,19 @@ def parse_action_decline(raw) -> Optional[dict]:
         "endpoint": nullable(raw.get("endpoint")),
         "request_digest": nullable(raw.get("request_digest")),
         "summary": nullable(raw.get("summary")),
+        # 1.17.0: only when the action has them (only a JSON string is kept),
+        # as the hosted service sends them; an action without money is unchanged.
+        **_money_members(raw),
     }
+
+
+def _money_members(raw: dict) -> dict:
+    """The amount, currency and payee members of a wire block, strings only (1.17.0)."""
+    out = {}
+    for key in ("amount", "currency", "payee"):
+        if isinstance(raw.get(key), str):
+            out[key] = raw[key]
+    return out
 
 
 #: What the agent is told when the confirmation needs a passkey the user has
@@ -565,6 +673,8 @@ def parse_action_confirmation(raw) -> Optional[dict]:
         "endpoint": nullable(raw.get("endpoint")),
         "request_digest": nullable(raw.get("request_digest")),
         "summary": nullable(raw.get("summary")),
+        # 1.17.0: only when the action has them (strings only).
+        **_money_members(raw),
     }
     # isinstance(1, bool) is False, so 1/0 are not taken for True/False.
     if isinstance(raw.get("enrollment_required"), bool):
@@ -627,6 +737,7 @@ def _authenticate_agent(
     consent_first: bool = False,
     request_digest: Optional[str] = None,
     action_summary: Optional[str] = None,
+    action_money: Optional[tuple] = None,
 ) -> dict:
     """Shared implementation behind get_agentadmit_user and require_scope*.
 
@@ -660,7 +771,9 @@ def _authenticate_agent(
     # Per-request introspection cache: two scope dependencies on one route
     # must not double-verify (and double-bill). Keyed by token.
     action_attestation_id = _request_attestation(request)
-    cache_key = (token, scope_used, bool(consent_first), action_attestation_id, request_digest, action_summary)
+    # ``action_money`` is the tuple already read by ``_read_action_money``
+    # (1.17.0); a call with other money never shares a cached verdict.
+    cache_key = (token, scope_used, bool(consent_first), action_attestation_id, request_digest, action_summary, action_money)
     if request is not None:
         try:
             cache = getattr(request.state, "_agentadmit_ctx_cache", None)
@@ -690,6 +803,9 @@ def _authenticate_agent(
             action_attestation_id=action_attestation_id,
             request_digest=request_digest,
             action_summary=action_summary,
+            action_amount=action_money[0] if action_money else None,
+            action_currency=action_money[1] if action_money else None,
+            action_payee=action_money[2] if action_money else None,
         )
     except RateLimitError:
         raise  # Let RateLimitError propagate as-is for caller to handle
@@ -699,6 +815,19 @@ def _authenticate_agent(
             status_code=401,
             detail=verify_response.json() if verify_response.headers.get("content-type", "").startswith("application/json") else {"error": "invalid_token", "error_description": "Token validation failed"},
         )
+
+    if verify_response.status_code == 400:
+        # 1.17.0: a 400 naming invalid_fields is the app's action field in the
+        # wrong form (the token was not looked at). Any other 400 keeps the
+        # earlier path below.
+        try:
+            err_data = verify_response.json()
+        except Exception:
+            err_data = None
+        fields = err_data.get("invalid_fields") if isinstance(err_data, dict) else None
+        if isinstance(fields, list) and fields and all(isinstance(f, str) for f in fields):
+            description = err_data.get("error_description")
+            raise ActionFieldsRejectedError(fields, description if isinstance(description, str) else None)
 
     if verify_response.status_code != 200:
         logger.error("AgentAdmit introspection returned %d: %s", verify_response.status_code, verify_response.text)
@@ -908,7 +1037,12 @@ def _finish_scope_check(agent_ctx: dict, scope: str) -> dict:
     return agent_ctx
 
 
-def require_scope(scope: str, action_summary: Optional[Callable] = None, report_outcome: bool = False):
+def require_scope(
+    scope: str,
+    action_summary: Optional[Callable] = None,
+    report_outcome: bool = False,
+    action_money=None,
+):
     """
     FastAPI dependency factory. Checks the agent's granted scopes include
     the required scope, then logs access.
@@ -929,8 +1063,24 @@ def require_scope(scope: str, action_summary: Optional[Callable] = None, report_
     link) and accepts the retry that presents the
     ``X-AgentAdmit-Action-Attestation`` header. AgentAdmit does not verify
     the summary against the request; it proves what the human was shown.
+
+    ``action_money`` (1.17.0, confirm-each-time routes): the amount, currency
+    and payee of THIS action, as a mapping ``{"amount": "50.00", "currency":
+    "USD", "payee": "Alex Rivera"}`` (``payee`` optional) or a callable
+    ``(body: Any, request) -> Optional[Mapping]`` (return None for an action
+    without money). Sent exactly as given as ``action_amount`` /
+    ``action_currency`` / ``action_payee``: nothing is stripped, re-cased,
+    rounded or converted (pass strings: ``"50.00"``, not ``Decimal`` or
+    ``50.0``). The hosted page shows them as reported by the app and the
+    passkey signature covers them; AgentAdmit does not check them against the
+    request or the payment. Unlike a summary, a callable that raises, returns
+    an awaitable, or returns something other than a mapping with an amount and
+    a currency fails the call with HTTP 500 ``server_error``
+    (:class:`ActionMoneyOptionError`): the call is never sent without the money
+    the app meant to have signed. A form the hosted service refuses (HTTP 400
+    ``invalid_fields``) is :class:`ActionFieldsRejectedError`, also HTTP 500.
     """
-    if action_summary is not None:
+    if action_summary is not None or action_money is not None:
         async def confirming_scope_checker(
             credentials: HTTPAuthorizationCredentials = Depends(security),
             request: Request = None,
@@ -950,20 +1100,25 @@ def require_scope(scope: str, action_summary: Optional[Callable] = None, report_
                     except Exception:
                         body = None
             summary = None
-            try:
-                summary = action_summary(body, request)
-            except Exception:
-                summary = None
-            if not isinstance(summary, str) or not summary.strip():
-                summary = None
-            else:
-                summary = summary.strip()[:_SUMMARY_MAX]
+            if action_summary is not None:
+                try:
+                    summary = action_summary(body, request)
+                except Exception:
+                    summary = None
+                if not isinstance(summary, str) or not summary.strip():
+                    summary = None
+                else:
+                    summary = summary.strip()[:_SUMMARY_MAX]
+            # Read once, before verify; a failure is HTTP 500 and verify is
+            # not called (1.17.0).
+            money = _read_action_money(action_money, body, request, request is not None)
             agent_ctx = _authenticate_agent(
                 credentials,
                 request=request,
                 scope_used=scope,
                 request_digest=request_digest_for(raw),
                 action_summary=summary,
+                action_money=money,
             )
             agent_ctx = _finish_scope_check(agent_ctx, scope)
             if report_outcome:
