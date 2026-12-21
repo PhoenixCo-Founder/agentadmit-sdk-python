@@ -121,3 +121,4 @@ def test_direct_call_keeps_every_keyword(sent):
     assert payload.get("scope_used") == "read:things"
     assert payload.get("action_summary") == "App words"
     assert payload.get("consent_first") is True
+    assert payload.get("request_digest") == "sha256:" + "a" * 64
