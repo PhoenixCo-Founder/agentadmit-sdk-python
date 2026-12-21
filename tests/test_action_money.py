@@ -288,18 +288,21 @@ def test_wire_boundary_refuses_for_direct_callers(monkeypatch):
 
 def test_same_body_on_every_retry(monkeypatch):
     bodies = []
+    sent = []
     answers = [httpx.Response(429, headers={"Retry-After": "0"}), httpx.Response(200, json=OK)]
 
     def fake_post(url, headers=None, json=None, timeout=None):
         bodies.append(json)
+        sent.append(dict(json))  # a snapshot of what this attempt sent
         return answers.pop(0)
 
     monkeypatch.setattr(auth_mod.httpx, "post", fake_post)
     monkeypatch.setattr(auth_mod.time, "sleep", lambda s: None)
     _introspect_with_retry("https://x/api/v1/verify", "ag_at_t", "app", "key", max_retries=1,
                            action_amount="50.00", action_currency="USD", action_payee="Alex")
-    assert len(bodies) == 2 and bodies[0] is bodies[1]
-    assert bodies[0]["action_amount"] == "50.00"
+    assert len(sent) == 2
+    for attempt in sent:
+        assert (attempt["action_amount"], attempt["action_currency"], attempt["action_payee"]) == ("50.00", "USD", "Alex")
 
 
 def test_cached_verdict_is_not_shared_across_different_money(hosted):
@@ -528,3 +531,16 @@ def test_wire_helper_refuses_incomplete_money(monkeypatch, money):
         _introspect_with_retry("https://x/api/v1/verify", "ag_at_t", "app", "key", **money)
     assert info.value.reason == "missing"
     assert posts == []
+
+
+# --- second read 3 ------------------------------------------------------
+
+def test_summary_only_route_parses_the_body_once(hosted, monkeypatch):
+    calls = []
+    real = auth_mod._parse_json_body
+    monkeypatch.setattr(auth_mod, "_parse_json_body", lambda raw: (calls.append(1), real(raw))[1])
+    _post(_client(action_summary=lambda b, req: "Pay an invoice"))
+    assert len(calls) == 1
+    calls.clear()
+    _post(_client(action_summary=lambda b, req: "Pay an invoice", action_money=USD))
+    assert len(calls) == 1  # a plain money value needs no parse

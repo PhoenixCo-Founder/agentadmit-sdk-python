@@ -1161,7 +1161,8 @@ def require_scope(
                     summary = summary.strip()[:_SUMMARY_MAX]
             # Read once, before verify; a failure is HTTP 500 and verify is
             # not called (1.17.0).
-            money = _read_action_money(action_money, _parse_json_body(raw), request, request is not None)
+            money_body = _parse_json_body(raw) if callable(action_money) and not isinstance(action_money, Mapping) else None
+            money = _read_action_money(action_money, money_body, request, request is not None)
             # Verification is synchronous (httpx.post, sleeps on 429): run it
             # and the access log in the threadpool so this async dependency
             # never blocks the event loop (1.17.0).
