@@ -341,6 +341,9 @@ def test_invalid_fields_error_carries_the_fields():
     {"error": "invalid_request", "invalid_fields": []},
     {"error": "invalid_request", "invalid_fields": [1]},
     {"error": "invalid_request", "invalid_fields": "action_amount"},
+    {"error": "invalid_request", "invalid_fields": ["token"]},
+    {"error": "invalid_request", "invalid_fields": ["action_amount", "token"]},
+    {"error": "bad_request", "invalid_fields": ["action_amount"]},
     None,
 ])
 def test_any_other_400_keeps_the_earlier_path(hosted, body):
@@ -451,7 +454,10 @@ def test_verification_does_not_block_the_event_loop(monkeypatch):
     other_ran = threading.Event()
     seen = {}
 
+    entered = threading.Event()
+
     def slow_post(url, headers=None, json=None, timeout=None):
+        entered.set()
         # Waits for the unrelated request; if the event loop were blocked by
         # this call, that request could not run and the wait would time out.
         seen["other_ran_during_verify"] = other_ran.wait(timeout=3)
@@ -474,7 +480,8 @@ def test_verification_does_not_block_the_event_loop(monkeypatch):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
             pay_task = asyncio.ensure_future(client.post(
                 "/api/payments", json={"invoice": "inv_1"}, headers={"Authorization": "Bearer ag_at_tok"}))
-            await asyncio.sleep(0.05)
+            # Ask for /health only once verify is running in its thread.
+            assert await asyncio.to_thread(entered.wait, 3)
             health = await client.get("/health")
             pay = await pay_task
         return pay.status_code, health.status_code

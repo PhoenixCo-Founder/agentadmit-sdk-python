@@ -376,6 +376,13 @@ def _read_action_money(option, body, request, has_request: bool):
     # Passed as given (no strip, no slice, no conversion).
     return (amount, currency, payee)
 
+#: The names the hosted verify route can list in ``invalid_fields`` for an
+#: action field (1.17.0): its own three, and the action-sessions names it
+#: refuses on verify. A 400 naming anything else keeps the earlier path.
+_ACTION_FIELD_NAMES = frozenset(
+    {"action_amount", "action_currency", "action_payee", "amount", "currency", "payee"}
+)
+
 #: What the agent is told when a money route could not read its own body (1.17.0).
 BODY_UNREADABLE_DESCRIPTION = "The request body could not be read, so the call was not sent."
 
@@ -870,7 +877,13 @@ def _authenticate_agent(
         except Exception:
             err_data = None
         fields = err_data.get("invalid_fields") if isinstance(err_data, dict) else None
-        if isinstance(fields, list) and fields and all(isinstance(f, str) for f in fields):
+        if (
+            isinstance(err_data, dict)
+            and err_data.get("error") == "invalid_request"
+            and isinstance(fields, list)
+            and fields
+            and all(isinstance(f, str) and f in _ACTION_FIELD_NAMES for f in fields)
+        ):
             description = err_data.get("error_description")
             raise ActionFieldsRejectedError(fields, description if isinstance(description, str) else None)
 
