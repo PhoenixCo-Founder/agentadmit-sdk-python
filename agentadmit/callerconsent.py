@@ -42,7 +42,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from agentadmit.config import get_config
-from agentadmit.auth import get_agentadmit_user, security
+from agentadmit.auth import _mark_outcome_report, get_agentadmit_user, security
 from agentadmit.consent import check_consent
 
 NON_AGENT_CLASSES = ("human_session", "in_app_ai")
@@ -75,6 +75,7 @@ def caller_consent(
     required_scope: Optional[str] = None,
     scope_group: Optional[str] = None,
     gate_human: bool = False,
+    report_outcome: bool = False,
 ):
     """
     FastAPI dependency factory enforcing caller-identity consent at one endpoint.
@@ -91,6 +92,11 @@ def caller_consent(
         required_scope: For the external_agent path, require this scope.
         scope_group: Optional finer-than-class consent group for the ledger.
         gate_human: Also gate the human_session class against a stored switch.
+        report_outcome: Report the response status of a permitted external
+            agent call to AgentAdmit after the response (1.17.0, off by
+            default; needs ``AgentAdmitMiddleware``). Turn it on for routes
+            that change something. Nothing is reported for a person, for
+            in-app AI, or for a call this gate refuses.
 
     Usage:
         @app.get("/api/records/{owner_id}")
@@ -166,6 +172,8 @@ def caller_consent(
                         "granted_scopes": agent_ctx.get("scopes", []),
                     },
                 )
+            if report_outcome:
+                _mark_outcome_report(request, agent_ctx.get("audit_row_id"))
             return {"auth_type": "agent", "caller_class": "external_agent", **agent_ctx, "consent": consent}
 
         # ── in_app_ai: your own AI code path, gated on the ledger ─────────────

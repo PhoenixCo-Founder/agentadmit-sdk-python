@@ -11,9 +11,9 @@ Usage:
     aa = AgentAdmitFlask(app, config_path="agentadmit.yaml")
 
     @app.route("/api/orders")
-    @aa.require_scope_if_agent("read:orders")
+    @aa.caller_consent(required_scope="read:orders")
     def get_orders():
-        user = aa.get_current_user_or_agent()
+        caller = g.agentadmit_caller  # caller_class; user, scopes for an agent
         ...
 """
 
@@ -24,10 +24,11 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import httpx
-from flask import Blueprint, Flask, g, jsonify, make_response, request
+from flask import Blueprint, Flask, after_this_request, g, jsonify, request
 
-from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _report_outcome_from_status, _request_attestation, presence_verified
+from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
 from agentadmit.config import load_config, get_config, get_scope_metadata, get_duration_options, get_tier_limits
+from agentadmit.integrations._gate import OutcomeReport, Refusal, VerifiedCall, parse_bearer, settle_external_agent, settle_non_agent
 from agentadmit.models import AppAttestedPresence, revocation_receipt_fields
 from agentadmit.storage import create_storage, StorageBackend
 from agentadmit.exceptions import ConfigurationError, IntrospectionUnavailableError, RateLimitError, VerifyRefusedError, verify_refused_error
@@ -92,17 +93,15 @@ class AgentAdmitFlask:
 
     def _get_bearer_token(self) -> Optional[str]:
         """Extract bearer token from Authorization header."""
-        auth = request.headers.get("Authorization", "")
-        if auth.startswith("Bearer "):
-            return auth[7:]
-        return None
+        return parse_bearer(request.headers.get("Authorization", ""))
 
-    def _validate_agent_token(self, token: str, scope_used: Optional[str] = None) -> dict:
+    def _validate_agent_token(self, token: str, scope_used: Optional[str] = None, consent_first: bool = False) -> dict:
         """Validate an ag_at_ token via mandatory introspection.
 
         ``scope_used`` (1.10.0) is the scope the calling decorator enforces;
         it rides the verify call as audit telemetry along with the inbound
-        endpoint (path only, query stripped) and method.
+        endpoint (path only, query stripped) and method. ``consent_first``
+        asks the hosted service to decide consent before scope.
         """
         if not token.startswith(self.config.token_prefix_access):
             raise ValueError("Not an AgentAdmit access token")
@@ -133,6 +132,7 @@ class AgentAdmitFlask:
                 scope_used=scope_used,
                 endpoint=endpoint,
                 method=method,
+                consent_first=consent_first,
                 action_attestation_id=action_attestation_id,
             )
         except RateLimitError:
@@ -224,6 +224,17 @@ class AgentAdmitFlask:
         # reported about itself. Review-time records only.
         _attach_agent_designation(context, data)
 
+        # Consent verdict and audit row id (1.17.0): the consent gate decides on
+        # the first; an outcome report needs the second. ``app_user_id`` is the
+        # identifier the hosted service knows the data owner by.
+        context["app_user_id"] = user_id
+        consent = data.get("consent")
+        if isinstance(consent, dict) and isinstance(consent.get("granted"), bool):
+            context["consent"] = consent
+        audit_row_id = data.get("audit_row_id")
+        if isinstance(audit_row_id, str) and audit_row_id:
+            context["audit_row_id"] = audit_row_id
+
         return context
 
     def get_current_user_or_agent(self) -> dict:
@@ -242,6 +253,120 @@ class AgentAdmitFlask:
                 return {"auth_type": "user", "user": user, "scopes": ["*"], "connection": None}
             return None
 
+    def _verified_ctx(self, token: str, scope: str) -> dict:
+        """The verify answer for a scope gate: the outer consent gate's own
+        when it verified this very call for this scope, else a new one."""
+        call = g.get("_agentadmit_verified_call")
+        if call is not None and call.answers(token, scope, _request_attestation(request)):
+            return call.ctx
+        return self._validate_agent_token(token, scope_used=scope)
+
+    def _report_after(self, audit_row_id: Optional[str]) -> None:
+        """Report this verified call once, when its response has been sent.
+
+        Flask hands over the response it is about to send, so an ``abort()``
+        or a handled exception is reported by the status the agent received.
+        """
+        reported = g.setdefault("_agentadmit_reported_rows", set())
+        if not audit_row_id or audit_row_id in reported:
+            return
+        reported.add(audit_row_id)
+
+        @after_this_request
+        def report_when_sent(response):
+            report = OutcomeReport(audit_row_id, response.status_code)
+            if response.is_streamed and not response.direct_passthrough:
+                chunks = response.response
+                response.response = report.watch(chunks)
+                if hasattr(chunks, "close"):
+                    response.call_on_close(chunks.close)
+            response.call_on_close(report.finish)
+            return response
+
+    def caller_consent(
+        self,
+        required_scope: Optional[str] = None,
+        resolve_data_owner_id: Optional[Callable] = None,
+        classify_non_agent: Optional[Callable] = None,
+        scope_group: Optional[str] = None,
+        gate_human: bool = False,
+        report_outcome: bool = False,
+    ):
+        """Decorator: caller-identity consent, then scope, at one endpoint (1.17.0).
+
+        The gate for a route an agent may call. An agent call is verified once,
+        and the data owner's own choice about external agents is decided before
+        the scope: ``require_scope`` and ``require_scope_if_agent`` alone do
+        not read that choice.
+
+        A request without an AgentAdmit token is a person's (or your in-app
+        AI's, when ``classify_non_agent`` says so) and goes on to your own
+        authentication: this is a consent gate, not an authenticator.
+
+        Args:
+            required_scope: The scope an external agent needs here.
+            resolve_data_owner_id: ``(request) -> str``, your identifier for
+                the data owner. Required for in-app AI and for ``gate_human``.
+            classify_non_agent: ``(request) -> "in_app_ai" | "human_session"``,
+                derived from the credential, never from a value the caller can
+                set. Any other answer is refused with 500.
+            scope_group: Optional finer consent group for the Consent Ledger.
+            gate_human: Also hold a person's call to a stored switch.
+            report_outcome: Report the response status of a permitted agent
+                call after the response. Off by default; meant for routes that
+                change something.
+
+        In the view, ``g.agentadmit_caller`` holds the caller context for every
+        class; ``g.agent_ctx`` holds it for an external agent only.
+        """
+        def decorator(f):
+            @functools.wraps(f)
+            def wrapped(*args, **kwargs):
+                g.pop("agent_ctx", None)
+                g.pop("agentadmit_caller", None)
+                token = self._get_bearer_token()
+                if not token or not token.startswith(self.config.token_prefix_access):
+                    try:
+                        g.agentadmit_caller = settle_non_agent(
+                            request, classify_non_agent, resolve_data_owner_id, scope_group, gate_human,
+                        )
+                    except Refusal as e:
+                        return jsonify(e.body), e.status
+                    return f(*args, **kwargs)
+
+                try:
+                    verified = self._validate_agent_token(token, scope_used=required_scope, consent_first=True)
+                    ctx = settle_external_agent(verified, required_scope, scope_group)
+                except Refusal as e:
+                    return jsonify(e.body), e.status
+                except RateLimitError:
+                    return jsonify({
+                        "error": "rate_limited",
+                        "error_description": "Authorization service is rate limiting; retry later",
+                    }), 502
+                except IntrospectionUnavailableError as e:
+                    return jsonify({"error": "service_unavailable", "error_description": str(e)}), 502
+                except VerifyRefusedError as e:
+                    return jsonify(e.payload), 403
+                except Exception as e:
+                    return jsonify({"error": "invalid_token", "error_description": str(e)}), 401
+
+                if required_scope:
+                    self._log_access(ctx, required_scope)
+                g.agent_ctx = ctx
+                g.agentadmit_caller = ctx
+                call = VerifiedCall(token, required_scope, _request_attestation(request), ctx)
+                g._agentadmit_verified_call = call
+                if report_outcome:
+                    self._report_after(ctx.get("audit_row_id"))
+                try:
+                    return f(*args, **kwargs)
+                finally:
+                    call.live = False
+                    g.pop("_agentadmit_verified_call", None)
+            return wrapped
+        return decorator
+
     def require_scope(self, scope: str, report_outcome: bool = False):
         """Decorator: require a specific scope (agent-only endpoints)."""
         def decorator(f):
@@ -252,7 +377,7 @@ class AgentAdmitFlask:
                     return jsonify({"error": "invalid_token", "error_description": "AgentAdmit token required"}), 401
 
                 try:
-                    ctx = self._validate_agent_token(token, scope_used=scope)
+                    ctx = self._verified_ctx(token, scope)
                 except RateLimitError:
                     return jsonify({
                         "error": "rate_limited",
@@ -275,10 +400,9 @@ class AgentAdmitFlask:
 
                 self._log_access(ctx, scope)
                 g.agent_ctx = ctx
-                response = make_response(f(*args, **kwargs))
                 if report_outcome:
-                    _report_outcome_from_status(ctx.get("audit_row_id"), response.status_code)
-                return response
+                    self._report_after(ctx.get("audit_row_id"))
+                return f(*args, **kwargs)
             return wrapped
         return decorator
 
@@ -332,7 +456,7 @@ class AgentAdmitFlask:
                     return f(*args, **kwargs)
 
                 try:
-                    ctx = self._validate_agent_token(token, scope_used=scope)
+                    ctx = self._verified_ctx(token, scope)
                 except RateLimitError:
                     return jsonify({
                         "error": "rate_limited",
@@ -354,10 +478,9 @@ class AgentAdmitFlask:
 
                 self._log_access(ctx, scope)
                 g.agent_ctx = ctx
-                response = make_response(f(*args, **kwargs))
                 if report_outcome:
-                    _report_outcome_from_status(ctx.get("audit_row_id"), response.status_code)
-                return response
+                    self._report_after(ctx.get("audit_row_id"))
+                return f(*args, **kwargs)
             return wrapped
         return decorator
 

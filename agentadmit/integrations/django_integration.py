@@ -17,11 +17,11 @@ Usage:
     }
 
     # views.py
-    from agentadmit.integrations.django_integration import require_scope_if_agent
+    from agentadmit.integrations.django_integration import caller_consent
 
-    @require_scope_if_agent("read:orders")
+    @caller_consent(required_scope="read:orders")
     def get_orders(request):
-        user = request.agentadmit_user
+        caller = request.agentadmit_caller  # caller_class; user, scopes for an agent
         ...
 
     # urls.py
@@ -40,12 +40,13 @@ from typing import Callable, Optional
 
 import httpx
 from django.http import JsonResponse
-from django.urls import path
+from django.urls import path, resolve
 from django.conf import settings
 
-from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _report_outcome_from_status, _request_attestation, presence_verified
+from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
 from agentadmit.config import load_config, get_config, get_scope_metadata, get_duration_options
 from agentadmit.exceptions import IntrospectionUnavailableError, RateLimitError, VerifyRefusedError, verify_refused_error
+from agentadmit.integrations._gate import OutcomeReport, Refusal, VerifiedCall, is_async_iterable, parse_bearer, settle_external_agent, settle_non_agent
 from agentadmit.models import AppAttestedPresence, revocation_receipt_fields
 from agentadmit.storage import create_storage
 
@@ -105,18 +106,16 @@ def _init():
 
 def _get_bearer_token(request) -> Optional[str]:
     """Extract bearer token from request."""
-    auth = request.META.get('HTTP_AUTHORIZATION', '')
-    if auth.startswith('Bearer '):
-        return auth[7:]
-    return None
+    return parse_bearer(request.META.get('HTTP_AUTHORIZATION', ''))
 
 
-def _validate_agent_token(token: str, request=None, scope_used: Optional[str] = None) -> dict:
+def _validate_agent_token(token: str, request=None, scope_used: Optional[str] = None, consent_first: bool = False) -> dict:
     """Validate an ag_at_ token via mandatory introspection.
 
     ``scope_used`` (1.10.0) is the scope the calling decorator enforces;
     it rides the verify call as audit telemetry along with the inbound
     endpoint (path only, query stripped) and method from ``request``.
+    ``consent_first`` asks the hosted service to decide consent before scope.
     """
     _init()
     if not token.startswith(_config.token_prefix_access):
@@ -142,6 +141,7 @@ def _validate_agent_token(token: str, request=None, scope_used: Optional[str] = 
             scope_used=scope_used,
             endpoint=endpoint,
             method=method,
+            consent_first=consent_first,
             action_attestation_id=action_attestation_id,
         )
     except RateLimitError:
@@ -232,6 +232,17 @@ def _validate_agent_token(token: str, request=None, scope_used: Optional[str] = 
     # reported about itself. Review-time records only.
     _attach_agent_designation(context, data)
 
+    # Consent verdict and audit row id (1.17.0): the consent gate decides on
+    # the first; an outcome report needs the second. ``app_user_id`` is the
+    # identifier the hosted service knows the data owner by.
+    context["app_user_id"] = user_id
+    consent = data.get("consent")
+    if isinstance(consent, dict) and isinstance(consent.get("granted"), bool):
+        context["consent"] = consent
+    audit_row_id = data.get("audit_row_id")
+    if isinstance(audit_row_id, str) and audit_row_id:
+        context["audit_row_id"] = audit_row_id
+
     return context
 
 
@@ -254,6 +265,94 @@ def _log_access(ctx, scope, request):
 
 
 # ---------------------------------------------------------------------------
+# One verification per call, one report per verified call (1.17.0)
+# ---------------------------------------------------------------------------
+
+# What ``request.agentadmit_user`` holds between the middleware and the view's
+# own gate: an agent is calling and nothing about it is verified yet. No scopes,
+# no user, and not None (None means no agent is involved).
+_UNVERIFIED_AGENT = {"auth_type": "agent", "verified": False, "user": None, "connection": None, "scopes": ()}
+
+
+def _verifies_itself(wrapped):
+    wrapped.agentadmit_verifies = True
+    return wrapped
+
+
+def _verifies(view_func, request) -> bool:
+    """True when this view's own gate verifies the agent call.
+
+    ``functools.wraps`` carries the mark through other decorators, and Django's
+    ``as_view()`` carries it from ``dispatch``. A gate on a single handler
+    (``method_decorator(gate)`` on ``post``) is found on the class.
+    """
+    if getattr(view_func, "agentadmit_verifies", False) is True:
+        return True
+    view_class = getattr(view_func, "view_class", None)
+    method = getattr(request, "method", None)
+    if view_class is None or not isinstance(method, str):
+        return False
+    return getattr(getattr(view_class, method.lower(), None), "agentadmit_verifies", False) is True
+
+
+def _view_verifies_itself(request) -> bool:
+    try:
+        match = resolve(request.path_info, urlconf=getattr(request, "urlconf", None))
+    except Exception:
+        return False  # no such view, or no URL configuration: verify here
+    return _verifies(match.func, request)
+
+
+def _verified_ctx(token: str, request, scope: str) -> dict:
+    """The verify answer for a scope gate: the outer consent gate's own when it
+    verified this very call for this scope, else a new one."""
+    call = getattr(request, "_agentadmit_verified_call", None)
+    if call is not None and call.answers(token, scope, _request_attestation(request)):
+        return call.ctx
+    return _validate_agent_token(token, request=request, scope_used=scope)
+
+
+def _view_then_report(view_func, request, args, kwargs, audit_row_id: Optional[str]):
+    """Run the view; have this verified call reported once.
+
+    With the middleware installed the report carries the status Django really
+    sends, a raised ``Http404`` or an unhandled exception included. Without it
+    only a response the view returned can be seen.
+    """
+    rows = getattr(request, "_agentadmit_outcome_rows", None)
+    if rows is None:
+        rows = request._agentadmit_outcome_rows = []
+    new = bool(audit_row_id) and audit_row_id not in rows
+    if new:
+        rows.append(audit_row_id)
+    response = view_func(request, *args, **kwargs)
+    if new and not getattr(request, "_agentadmit_outcome_middleware", False):
+        _report_when_sent(response, audit_row_id)
+    return response
+
+
+def _report_when_sent(response, audit_row_id: str) -> None:
+    status_code = getattr(response, "status_code", None)
+    if not isinstance(status_code, int):
+        return
+    report = OutcomeReport(audit_row_id, status_code)
+    if getattr(response, "streaming", False) and getattr(response, "file_to_stream", None) is None:
+        chunks = response.streaming_content
+        response.streaming_content = (
+            report.watch_async(chunks) if is_async_iterable(chunks) else report.watch(chunks)
+        )
+    close = response.close
+
+    def close_then_report():
+        try:
+            close()
+        finally:
+            report.finish()
+
+    response.close = close_then_report
+
+
+# ---------------------------------------------------------------------------
 # Middleware
 # ---------------------------------------------------------------------------
 
@@ -265,16 +364,131 @@ class AgentAdmitMiddleware:
         _init()
 
     def __call__(self, request):
+        request._agentadmit_outcome_middleware = True
+        response = self._respond(request)
+        for audit_row_id in getattr(request, "_agentadmit_outcome_rows", None) or ():
+            _report_when_sent(response, audit_row_id)
+        return response
+
+    def _respond(self, request):
         token = _get_bearer_token(request)
         request.agentadmit_user = None
         if token and token.startswith(_config.token_prefix_access):
-            # A token that CLAIMS to be an AgentAdmit token but fails
-            # introspection is rejected here — silently treating it as an
-            # anonymous request would let a forged/revoked token reach views
-            # that use `agentadmit_user is None` to mean "no agent involved".
+            if _view_verifies_itself(request):
+                # The view's own gate verifies this call, with its scope and
+                # its consent question. Verifying here too would count the call
+                # twice against the limit the user set (1.17.0).
+                request.agentadmit_user = dict(_UNVERIFIED_AGENT)
+                return self.get_response(request)
+            refused = self._verify(request, token)
+            if refused is not None:
+                return refused
+
+        return self.get_response(request)
+
+    def process_view(self, request, view_func, view_args, view_kwargs):
+        """The view Django really chose must be the one that verifies.
+
+        Another middleware can change the URL configuration after ``__call__``
+        looked the view up. An agent call left to a gate that is not there is
+        verified here, before the view runs.
+        """
+        user = getattr(request, "agentadmit_user", None)
+        if (
+            isinstance(user, dict)
+            and user.get("verified") is False
+            and not _verifies(view_func, request)
+        ):
+            return self._verify(request, _get_bearer_token(request))
+        return None
+
+    def _verify(self, request, token):
+        """Verify and attach the context, or return the refusal response."""
+        # A token that CLAIMS to be an AgentAdmit token but fails
+        # introspection is rejected here — silently treating it as an
+        # anonymous request would let a forged/revoked token reach views
+        # that use `agentadmit_user is None` to mean "no agent involved".
+        try:
+            ctx = _validate_agent_token(token, request=request)
+            request.agentadmit_user = {"auth_type": "agent", **ctx}
+        except RateLimitError:
+            return JsonResponse({
+                "error": "rate_limited",
+                "error_description": "Authorization service is rate limiting; retry later",
+            }, status=502)
+        except IntrospectionUnavailableError as e:
+            return JsonResponse({"error": "service_unavailable", "error_description": str(e)}, status=502)
+        except VerifyRefusedError as e:
+            return JsonResponse(e.payload, status=403)
+        except Exception as e:
+            return JsonResponse({"error": "invalid_token", "error_description": str(e)}, status=401)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Decorators
+# ---------------------------------------------------------------------------
+
+def caller_consent(
+    required_scope: Optional[str] = None,
+    resolve_data_owner_id: Optional[Callable] = None,
+    classify_non_agent: Optional[Callable] = None,
+    scope_group: Optional[str] = None,
+    gate_human: bool = False,
+    report_outcome: bool = False,
+):
+    """Decorator: caller-identity consent, then scope, at one view (1.17.0).
+
+    The gate for a view an agent may call. An agent call is verified once (the
+    middleware leaves it to this gate), and the data owner's own choice about
+    external agents is decided before the scope: ``require_scope`` and
+    ``require_scope_if_agent`` alone do not read that choice.
+
+    A request without an AgentAdmit token is a person's (or your in-app AI's,
+    when ``classify_non_agent`` says so) and goes on to your own
+    authentication: this is a consent gate, not an authenticator.
+
+    Args:
+        required_scope: The scope an external agent needs here.
+        resolve_data_owner_id: ``(request) -> str``, your identifier for the
+            data owner. Required for in-app AI and for ``gate_human``.
+        classify_non_agent: ``(request) -> "in_app_ai" | "human_session"``,
+            derived from the credential, never from a value the caller can set.
+            Any other answer is refused with 500.
+        scope_group: Optional finer consent group for the Consent Ledger.
+        gate_human: Also hold a person's call to a stored switch.
+        report_outcome: Report the response status of a permitted agent call
+            after the response. Off by default; meant for views that change
+            something.
+
+    In the view, ``request.agentadmit_caller`` holds the caller context for
+    every class; ``request.agentadmit_user`` holds it for an external agent
+    only. On a class-based view use
+    ``method_decorator(caller_consent(...), name="dispatch")``.
+    """
+    def decorator(view_func):
+        @functools.wraps(view_func)
+        def wrapped(request, *args, **kwargs):
+            _init()
+            request.agentadmit_caller = None
+            token = _get_bearer_token(request)
+            if not token or not token.startswith(_config.token_prefix_access):
+                request.agentadmit_user = None
+                try:
+                    request.agentadmit_caller = settle_non_agent(
+                        request, classify_non_agent, resolve_data_owner_id, scope_group, gate_human,
+                    )
+                except Refusal as e:
+                    return JsonResponse(e.body, status=e.status)
+                return view_func(request, *args, **kwargs)
+
             try:
-                ctx = _validate_agent_token(token, request=request)
-                request.agentadmit_user = {"auth_type": "agent", **ctx}
+                verified = _validate_agent_token(
+                    token, request=request, scope_used=required_scope, consent_first=True,
+                )
+                ctx = settle_external_agent(verified, required_scope, scope_group)
+            except Refusal as e:
+                return JsonResponse(e.body, status=e.status)
             except RateLimitError:
                 return JsonResponse({
                     "error": "rate_limited",
@@ -287,12 +501,22 @@ class AgentAdmitMiddleware:
             except Exception as e:
                 return JsonResponse({"error": "invalid_token", "error_description": str(e)}, status=401)
 
-        return self.get_response(request)
+            if required_scope:
+                _log_access(ctx, required_scope, request)
+            request.agentadmit_user = ctx
+            request.agentadmit_caller = ctx
+            call = VerifiedCall(token, required_scope, _request_attestation(request), ctx)
+            request._agentadmit_verified_call = call
+            try:
+                return _view_then_report(
+                    view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
+                )
+            finally:
+                call.live = False
+                request._agentadmit_verified_call = None
+        return _verifies_itself(wrapped)
+    return decorator
 
-
-# ---------------------------------------------------------------------------
-# Decorators
-# ---------------------------------------------------------------------------
 
 def require_scope(scope: str, report_outcome: bool = False):
     """Decorator: require scope (agent-only)."""
@@ -305,7 +529,7 @@ def require_scope(scope: str, report_outcome: bool = False):
                 return JsonResponse({"error": "invalid_token"}, status=401)
 
             try:
-                ctx = _validate_agent_token(token, request=request, scope_used=scope)
+                ctx = _verified_ctx(token, request, scope)
             except RateLimitError:
                 return JsonResponse({
                     "error": "rate_limited",
@@ -323,11 +547,10 @@ def require_scope(scope: str, report_outcome: bool = False):
 
             _log_access(ctx, scope, request)
             request.agentadmit_user = {"auth_type": "agent", **ctx}
-            response = view_func(request, *args, **kwargs)
-            if report_outcome:
-                _report_outcome_from_status(ctx.get("audit_row_id"), getattr(response, "status_code", None))
-            return response
-        return wrapped
+            return _view_then_report(
+                view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
+            )
+        return _verifies_itself(wrapped)
     return decorator
 
 
@@ -369,7 +592,7 @@ def require_presence():
 
             request.agentadmit_user = {"auth_type": "agent", **ctx}
             return view_func(request, *args, **kwargs)
-        return wrapped
+        return _verifies_itself(wrapped)
     return decorator
 
 
@@ -384,7 +607,7 @@ def require_scope_if_agent(scope: str, report_outcome: bool = False):
                 return view_func(request, *args, **kwargs)
 
             try:
-                ctx = _validate_agent_token(token, request=request, scope_used=scope)
+                ctx = _verified_ctx(token, request, scope)
             except RateLimitError:
                 return JsonResponse({
                     "error": "rate_limited",
@@ -402,11 +625,10 @@ def require_scope_if_agent(scope: str, report_outcome: bool = False):
 
             _log_access(ctx, scope, request)
             request.agentadmit_user = {"auth_type": "agent", **ctx}
-            response = view_func(request, *args, **kwargs)
-            if report_outcome:
-                _report_outcome_from_status(ctx.get("audit_row_id"), getattr(response, "status_code", None))
-            return response
-        return wrapped
+            return _view_then_report(
+                view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
+            )
+        return _verifies_itself(wrapped)
     return decorator
 
 
