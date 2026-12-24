@@ -5,6 +5,7 @@ counts them, so "verified once" and "reported once" are measured on the wire.
 """
 
 import json
+from unittest.mock import MagicMock
 
 import django
 import httpx
@@ -26,13 +27,14 @@ from django.views import View
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from flask import Flask, Response, abort, g
+from flask import Flask, Response, abort, g, send_file
 
 import agentadmit.auth as auth_mod
 import agentadmit.consent as consent_mod
 import agentadmit.middleware as mw_mod
 from agentadmit import AgentAdmitMiddleware, caller_consent, require_scope
 from agentadmit.auth import get_agentadmit_user, outcome_for_status
+from agentadmit.config import load_config
 from agentadmit.integrations import _gate, django_integration as di, flask_integration as fi
 from agentadmit.storage import MemoryStorage
 
@@ -49,6 +51,7 @@ class Hosted:
         self.scopes = [SCOPE]
         self.ledger = {"granted": True, "source": "setting"}
         self.outcome_status = 201
+        self.presence = None
 
     def post(self, url, headers=None, json=None, timeout=None, **_):
         req = httpx.Request("POST", url)
@@ -58,6 +61,8 @@ class Hosted:
                 "active": True, "user_id": "u1", "connection_id": "c1", "scopes": self.scopes,
                 "audit_row_id": f"row-{len(self.verifies)}",
             }
+            if self.presence is not None:
+                body["presence"] = self.presence
             if self.consent is not None:
                 body["consent"] = self.consent
                 if not self.consent["granted"]:
@@ -108,14 +113,18 @@ class FlaskKit:
     def scope_gate(self, *a, **kw):
         return self.aa.require_scope(*a, **kw)
 
-    def run(self, decorators, status=200, headers=AGENT, raises=None, stream=None):
+    def run(self, decorators, status=200, headers=AGENT, raises=None, stream=None, setup=None, inside=None):
         app = Flask(__name__)
         self.aa.init_app(app)
+        if setup:
+            setup(app)
         self.seen = None
 
         def view():
             self.seen = dict(g.get("agentadmit_caller") or {})
             self.agent = g.get("agent_ctx")
+            if inside:
+                return inside()
             if raises == "not_found":
                 abort(404)
             if raises:
@@ -139,6 +148,7 @@ class DjangoKit:
     def __init__(self, config_path, monkeypatch):
         monkeypatch.setattr(di, "_config", None)
         monkeypatch.setattr(dj_settings, "AGENTADMIT_CONFIG", {"config_path": config_path}, raising=False)
+        self.monkeypatch = monkeypatch
         dj_settings.SECRET_KEY = "test"  # read when Django renders its own 500 page
         self.module = di
 
@@ -293,6 +303,41 @@ def test_both_gates_verify_once_and_report_once(kit, hosted):
     assert hosted.outcomes == [("row-1", "executed", "2xx")]
 
 
+@pytest.mark.parametrize("presence,expected", [({"verified": True}, 200), ({"verified": False}, 403), (None, 403)])
+def test_the_presence_gate_reads_the_same_verification(kit, hosted, presence, expected):
+    hosted.presence = presence
+    inner = kit.aa.require_presence() if isinstance(kit, FlaskKit) else di.require_presence()
+    assert kit.run([kit.gate(required_scope=SCOPE), inner])[0] == expected
+    assert len(hosted.verifies) == 1
+
+
+def test_a_presence_gate_outside_does_not_answer_for_a_scope(kit, hosted):
+    hosted.presence = {"verified": True}
+    outer = kit.aa.require_presence() if isinstance(kit, FlaskKit) else di.require_presence()
+    kit.run([outer, kit.scope_gate(SCOPE)])
+    assert [v.get("scope_used") for v in hosted.verifies] == [None, SCOPE]
+
+
+def test_one_call_is_logged_once(kit, hosted):
+    storage = MagicMock()
+    storage.get_user.return_value = {"user_id": "u1"}
+    if isinstance(kit, FlaskKit):
+        kit.aa.storage = storage
+    else:
+        di._init()
+        kit.monkeypatch.setattr(di, "_storage", storage)
+    kit.run([kit.gate(required_scope=SCOPE), kit.scope_gate(SCOPE)])
+    assert storage.log_access.call_count == 1
+
+
+def test_flask_the_view_reads_the_caller_without_a_second_verify(config_path, hosted):
+    kit = FlaskKit(config_path)
+    for outer in (kit.gate(required_scope=SCOPE), kit.scope_gate(SCOPE)):
+        hosted.verifies.clear()
+        kit.run([outer], inside=lambda: {"who": kit.aa.get_current_user_or_agent()["user"]["user_id"]})
+        assert len(hosted.verifies) == 1
+
+
 def test_an_inner_gate_for_another_scope_verifies_itself(kit, hosted):
     hosted.scopes = [SCOPE, "delete:x"]
     kit.run([kit.gate(required_scope=SCOPE), kit.scope_gate("delete:x")])
@@ -336,13 +381,103 @@ def test_the_report_waits_for_the_whole_stream(kit, hosted):
     assert hosted.outcomes == [("row-1", "executed", "2xx")]
 
 
-def test_a_stream_cut_short_reports_nothing(hosted):
-    report = _gate.OutcomeReport("row-1", 200)
-    chunks = report.watch(iter([b"a", b"b"]))
-    next(chunks)
-    chunks.close()
-    report.finish()
+@pytest.mark.parametrize("read_first", [True, False])
+@pytest.mark.parametrize("wsgi", [True, False])
+def test_a_body_cut_short_or_never_started_reports_nothing(hosted, config_path, read_first, wsgi):
+    report = _gate.OutcomeReport(load_config(config_path), "row-1")
+    if wsgi:
+        def app(environ, start_response):
+            start_response("200 OK", [])
+            environ[_gate.OUTCOME_ENVIRON_KEY].append(report)
+            return iter([b"a", b"b"])
+        body = _gate.OutcomeWSGI(app)({}, lambda *a: None)
+        finish = body.close
+    else:
+        body = report.watch(iter([b"a", b"b"]))
+        finish = lambda: (body.close(), report.finish(200))
+    if read_first:
+        next(body)
+    finish()
     assert hosted.outcomes == []
+
+
+def test_an_async_body_is_reported_only_when_whole(hosted, config_path):
+    import asyncio
+    load_config(config_path)
+
+    async def source():
+        yield b"a"
+        yield b"b"
+
+    async def go(whole):
+        report = _gate.OutcomeReport(load_config(config_path), "row-1")
+        chunks = report.watch_async(source())
+        async for _ in chunks:
+            if not whole:
+                break
+        report.finish(200)
+
+    asyncio.run(go(False))
+    assert hosted.outcomes == []
+    asyncio.run(go(True))
+    assert hosted.outcomes == [("row-1", "executed", "2xx")]
+
+
+def test_flask_hooks_that_change_or_replace_the_response_are_seen(config_path, hosted):
+    def change(app):
+        @app.after_request
+        def hook(response):
+            response.status_code = 503
+            return response
+
+    def replace(app):
+        @app.after_request
+        def hook(_response):
+            return app.response_class("no", status=409)
+
+    kit = FlaskKit(config_path)
+    gate = kit.gate(required_scope=SCOPE, report_outcome=True)
+    assert kit.run([gate], setup=change)[0] == 503
+    assert kit.run([gate], setup=replace)[0] == 409
+    assert hosted.outcomes == [("row-1", "unknown", "5xx"), ("row-2", "failed", "4xx")]
+
+
+def test_a_file_response_is_reported(kit, hosted, tmp_path):
+    f = tmp_path / "f.bin"
+    f.write_bytes(b"x" * 100_000)
+    gate = kit.gate(required_scope=SCOPE, report_outcome=True)
+    if isinstance(kit, FlaskKit):
+        got = kit.run([gate], inside=lambda: send_file(f))
+    else:
+        got = kit.run([gate], view=lambda request: django.http.FileResponse(open(f, "rb")))
+    assert got == (200, b"x" * 100_000)
+    assert hosted.outcomes == [("row-1", "executed", "2xx")]
+
+
+def test_two_flask_apps_keep_their_own_configuration(tmp_path, monkeypatch):
+    calls = []
+
+    def kit_for(name):
+        f = tmp_path / f"{name}.yaml"
+        f.write_text("\n".join([
+            f"app_id: {name}", f"app_name: {name}", f"api_key: aa_test_{name}", "api_base_url: http://localhost",
+            f"agentadmit_api_url: https://{name}.example", "storage:", "  backend: memory", "scopes:",
+            f"  - name: {SCOPE}", "    description: d", "    category: c", "    role: user",
+        ]))
+        return FlaskKit(str(f))
+
+    def post(url, headers=None, json=None, timeout=None, **_):
+        calls.append((url.split("/")[2], url.split("/")[-1], headers["Authorization"]))
+        body = {"active": True, "user_id": "u1", "connection_id": "c1", "scopes": [SCOPE], "audit_row_id": "r"}
+        if url.endswith("/check"):
+            body = {"granted": True, "source": "setting"}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", lambda self, url, **kw: post(url, **kw))
+    first, _second = kit_for("one"), kit_for("two")
+    assert first.run([first.gate(required_scope=SCOPE, report_outcome=True)])[0] == 200
+    assert calls == [("one.example", last, "Bearer aa_test_one") for last in ("verify", "check", "outcome")]
 
 
 def test_the_record_of_a_verified_call_ends_with_the_call(kit, hosted):
@@ -404,6 +539,23 @@ def test_django_class_view_is_verified_once_on_dispatch_and_on_a_handler(dj, hos
         assert len(hosted.verifies) == 1
 
 
+def test_django_head_is_served_by_a_gated_get(dj, hosted):
+    gate = di.caller_consent(required_scope=SCOPE)
+
+    class Implicit(View):
+        @method_decorator(gate)
+        def get(self, request):
+            return HttpResponse("x")
+
+    class Explicit(Implicit):
+        def head(self, request):
+            return HttpResponse(request.agentadmit_user["scopes"][0])
+
+    request = RequestFactory().head("/x")
+    assert di._verifies(Implicit.as_view(), request) is True
+    assert di._verifies(Explicit.as_view(), request) is False
+
+
 def test_django_code_before_the_gate_sees_an_agent_with_no_rights(dj, hosted):
     import functools
     seen = {}
@@ -439,13 +591,13 @@ def test_django_a_view_swapped_after_the_lookup_is_verified(dj, hosted):
 def fast(config_path, hosted, monkeypatch):
     monkeypatch.setattr(mw_mod, "create_storage", lambda _c: MemoryStorage())
     monkeypatch.setattr(auth_mod, "_warned_no_outcome_middleware", False)
+    monkeypatch.setattr(auth_mod, "_storage", MemoryStorage())
 
     def run(*deps, status=200, headers=AGENT, middleware=True):
         app = FastAPI()
         if middleware:
             app.add_middleware(AgentAdmitMiddleware, config_path=config_path, sync_scopes=False)
         else:
-            from agentadmit.config import load_config
             load_config(config_path)
 
         @app.post("/x", dependencies=[Depends(d) for d in deps])
@@ -477,8 +629,14 @@ def test_fastapi_both_gates_verify_once_and_report_once(fast, hosted):
     assert hosted.outcomes == [("row-1", "executed", "2xx")]
 
 
+def test_fastapi_a_grant_from_the_ledger_serves_later_dependencies(fast, hosted):
+    hosted.consent = None
+    fast(caller_consent(required_scope=SCOPE, report_outcome=True), require_scope(SCOPE, report_outcome=True), get_agentadmit_user)
+    assert (len(hosted.verifies), len(hosted.checks), len(hosted.outcomes)) == (1, 1, 1)
+
+
 def test_fastapi_says_so_when_no_middleware_can_report(fast, hosted, caplog):
-    fast(caller_consent(required_scope=SCOPE, report_outcome=True), middleware=False)
+    assert fast(caller_consent(required_scope=SCOPE, report_outcome=True), middleware=False) == 200
     assert "AgentAdmitMiddleware is not installed" in caplog.text
 
 

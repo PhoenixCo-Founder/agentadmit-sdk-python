@@ -31,6 +31,7 @@ Usage:
     ]
 """
 
+import contextlib
 import functools
 import json
 import logging
@@ -292,7 +293,10 @@ def _verifies(view_func, request) -> bool:
     method = getattr(request, "method", None)
     if view_class is None or not isinstance(method, str):
         return False
-    return getattr(getattr(view_class, method.lower(), None), "agentadmit_verifies", False) is True
+    name = method.lower()
+    if name == "head" and not hasattr(view_class, "head"):
+        name = "get"  # Django's View serves HEAD with get()
+    return getattr(getattr(view_class, name, None), "agentadmit_verifies", False) is True
 
 
 def _view_verifies_itself(request) -> bool:
@@ -303,13 +307,34 @@ def _view_verifies_itself(request) -> bool:
     return _verifies(match.func, request)
 
 
-def _verified_ctx(token: str, request, scope: str) -> dict:
-    """The verify answer for a scope gate: the outer consent gate's own when it
-    verified this very call for this scope, else a new one."""
+def _agent_ctx(token: str, request, scope: Optional[str] = None) -> dict:
+    """The verify answer: an outer gate's own when it verified this very call
+    (for this scope, when one is asked for), else a new one."""
     call = getattr(request, "_agentadmit_verified_call", None)
     if call is not None and call.answers(token, scope, _request_attestation(request)):
         return call.ctx
     return _validate_agent_token(token, request=request, scope_used=scope)
+
+
+def _answered_by_outer_gate(request, ctx: dict) -> bool:
+    outer = getattr(request, "_agentadmit_verified_call", None)
+    return outer is not None and outer.ctx is ctx
+
+
+@contextlib.contextmanager
+def _serving(request, token: str, scope: Optional[str], ctx: dict):
+    """While the view runs, gates inside it reuse this verified call."""
+    if _answered_by_outer_gate(request, ctx):
+        yield  # the outer gate ends the record itself
+        return
+    outer = getattr(request, "_agentadmit_verified_call", None)
+    call = VerifiedCall(token, scope, _request_attestation(request), ctx)
+    request._agentadmit_verified_call = call
+    try:
+        yield
+    finally:
+        call.live = False
+        request._agentadmit_verified_call = outer
 
 
 def _view_then_report(view_func, request, args, kwargs, audit_row_id: Optional[str]):
@@ -327,16 +352,17 @@ def _view_then_report(view_func, request, args, kwargs, audit_row_id: Optional[s
         rows.append(audit_row_id)
     response = view_func(request, *args, **kwargs)
     if new and not getattr(request, "_agentadmit_outcome_middleware", False):
-        _report_when_sent(response, audit_row_id)
+        _report_when_sent(request, response, audit_row_id)
     return response
 
 
-def _report_when_sent(response, audit_row_id: str) -> None:
-    status_code = getattr(response, "status_code", None)
-    if not isinstance(status_code, int):
+def _report_when_sent(request, response, audit_row_id: str) -> None:
+    if not isinstance(getattr(response, "status_code", None), int):
         return
-    report = OutcomeReport(audit_row_id, status_code)
-    if getattr(response, "streaming", False) and getattr(response, "file_to_stream", None) is None:
+    report = OutcomeReport(_config, audit_row_id)
+    if getattr(response, "streaming", False):
+        # Setting the content again also turns a file into plain chunks, so a
+        # transfer cut short is seen.
         chunks = response.streaming_content
         response.streaming_content = (
             report.watch_async(chunks) if is_async_iterable(chunks) else report.watch(chunks)
@@ -347,7 +373,9 @@ def _report_when_sent(response, audit_row_id: str) -> None:
         try:
             close()
         finally:
-            report.finish()
+            if getattr(request, "method", None) == "HEAD" or response.status_code in (204, 304):
+                report.complete = True  # these have no body to send
+            report.finish(response.status_code)
 
     response.close = close_then_report
 
@@ -367,7 +395,7 @@ class AgentAdmitMiddleware:
         request._agentadmit_outcome_middleware = True
         response = self._respond(request)
         for audit_row_id in getattr(request, "_agentadmit_outcome_rows", None) or ():
-            _report_when_sent(response, audit_row_id)
+            _report_when_sent(request, response, audit_row_id)
         return response
 
     def _respond(self, request):
@@ -476,7 +504,7 @@ def caller_consent(
                 request.agentadmit_user = None
                 try:
                     request.agentadmit_caller = settle_non_agent(
-                        request, classify_non_agent, resolve_data_owner_id, scope_group, gate_human,
+                        _config, request, classify_non_agent, resolve_data_owner_id, scope_group, gate_human,
                     )
                 except Refusal as e:
                     return JsonResponse(e.body, status=e.status)
@@ -486,7 +514,7 @@ def caller_consent(
                 verified = _validate_agent_token(
                     token, request=request, scope_used=required_scope, consent_first=True,
                 )
-                ctx = settle_external_agent(verified, required_scope, scope_group)
+                ctx = settle_external_agent(_config, verified, required_scope, scope_group)
             except Refusal as e:
                 return JsonResponse(e.body, status=e.status)
             except RateLimitError:
@@ -505,15 +533,10 @@ def caller_consent(
                 _log_access(ctx, required_scope, request)
             request.agentadmit_user = ctx
             request.agentadmit_caller = ctx
-            call = VerifiedCall(token, required_scope, _request_attestation(request), ctx)
-            request._agentadmit_verified_call = call
-            try:
+            with _serving(request, token, required_scope, ctx):
                 return _view_then_report(
                     view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
                 )
-            finally:
-                call.live = False
-                request._agentadmit_verified_call = None
         return _verifies_itself(wrapped)
     return decorator
 
@@ -529,7 +552,7 @@ def require_scope(scope: str, report_outcome: bool = False):
                 return JsonResponse({"error": "invalid_token"}, status=401)
 
             try:
-                ctx = _verified_ctx(token, request, scope)
+                ctx = _agent_ctx(token, request, scope)
             except RateLimitError:
                 return JsonResponse({
                     "error": "rate_limited",
@@ -545,11 +568,13 @@ def require_scope(scope: str, report_outcome: bool = False):
             if scope not in ctx.get("scopes", []):
                 return JsonResponse({"error": "insufficient_scope", "required_scope": scope}, status=403)
 
-            _log_access(ctx, scope, request)
+            if not _answered_by_outer_gate(request, ctx):
+                _log_access(ctx, scope, request)
             request.agentadmit_user = {"auth_type": "agent", **ctx}
-            return _view_then_report(
-                view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
-            )
+            with _serving(request, token, scope, ctx):
+                return _view_then_report(
+                    view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
+                )
         return _verifies_itself(wrapped)
     return decorator
 
@@ -571,7 +596,7 @@ def require_presence():
                 return JsonResponse({"error": "invalid_token"}, status=401)
 
             try:
-                ctx = _validate_agent_token(token, request=request)
+                ctx = _agent_ctx(token, request)
             except RateLimitError:
                 return JsonResponse({
                     "error": "rate_limited",
@@ -591,7 +616,8 @@ def require_presence():
                 }, status=403)
 
             request.agentadmit_user = {"auth_type": "agent", **ctx}
-            return view_func(request, *args, **kwargs)
+            with _serving(request, token, None, ctx):
+                return view_func(request, *args, **kwargs)
         return _verifies_itself(wrapped)
     return decorator
 
@@ -607,7 +633,7 @@ def require_scope_if_agent(scope: str, report_outcome: bool = False):
                 return view_func(request, *args, **kwargs)
 
             try:
-                ctx = _verified_ctx(token, request, scope)
+                ctx = _agent_ctx(token, request, scope)
             except RateLimitError:
                 return JsonResponse({
                     "error": "rate_limited",
@@ -623,11 +649,13 @@ def require_scope_if_agent(scope: str, report_outcome: bool = False):
             if scope not in ctx.get("scopes", []):
                 return JsonResponse({"error": "insufficient_scope", "required_scope": scope}, status=403)
 
-            _log_access(ctx, scope, request)
+            if not _answered_by_outer_gate(request, ctx):
+                _log_access(ctx, scope, request)
             request.agentadmit_user = {"auth_type": "agent", **ctx}
-            return _view_then_report(
-                view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
-            )
+            with _serving(request, token, scope, ctx):
+                return _view_then_report(
+                    view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
+                )
         return _verifies_itself(wrapped)
     return decorator
 

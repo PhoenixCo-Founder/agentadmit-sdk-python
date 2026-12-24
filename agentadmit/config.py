@@ -7,6 +7,8 @@ App owners define their scopes, durations, tiers, and settings in agentadmit.yam
 This module loads that config and makes it available to the rest of the SDK.
 """
 
+import contextlib
+import contextvars
 import os
 import logging
 from pathlib import Path
@@ -270,9 +272,27 @@ def load_config(path: str = "agentadmit.yaml") -> AgentAdmitConfig:
     return _config
 
 
+# Two apps in one process each load a config, and the last one loaded is the
+# module's. A gate binds its own app's config around its hosted calls (1.17.0).
+_bound_config = contextvars.ContextVar("agentadmit_bound_config", default=None)
+
+
+@contextlib.contextmanager
+def using_config(config: "AgentAdmitConfig"):
+    """Make ``get_config()`` answer with this config inside the block."""
+    reset = _bound_config.set(config)
+    try:
+        yield
+    finally:
+        _bound_config.reset(reset)
+
+
 def get_config() -> AgentAdmitConfig:
     """Get the loaded config. Raises if not loaded yet."""
     global _config
+    bound = _bound_config.get()
+    if bound is not None:
+        return bound
     if _config is None:
         from agentadmit.exceptions import ConfigurationError
         raise ConfigurationError("AgentAdmit config not loaded. Call load_config() first.")

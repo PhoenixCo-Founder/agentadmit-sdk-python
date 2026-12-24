@@ -17,6 +17,7 @@ Usage:
         ...
 """
 
+import contextlib
 import functools
 import logging
 import secrets
@@ -24,11 +25,11 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import httpx
-from flask import Blueprint, Flask, after_this_request, g, jsonify, request
+from flask import Blueprint, Flask, g, jsonify, request
 
 from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
 from agentadmit.config import load_config, get_config, get_scope_metadata, get_duration_options, get_tier_limits
-from agentadmit.integrations._gate import OutcomeReport, Refusal, VerifiedCall, parse_bearer, settle_external_agent, settle_non_agent
+from agentadmit.integrations._gate import OUTCOME_ENVIRON_KEY, OutcomeReport, OutcomeWSGI, Refusal, VerifiedCall, parse_bearer, settle_external_agent, settle_non_agent
 from agentadmit.models import AppAttestedPresence, revocation_receipt_fields
 from agentadmit.storage import create_storage, StorageBackend
 from agentadmit.exceptions import ConfigurationError, IntrospectionUnavailableError, RateLimitError, VerifyRefusedError, verify_refused_error
@@ -89,6 +90,7 @@ class AgentAdmitFlask:
         """Register the AgentAdmit blueprint with the Flask app."""
         bp = self._create_blueprint()
         app.register_blueprint(bp)
+        app.wsgi_app = OutcomeWSGI(app.wsgi_app)
         logger.info("AgentAdmit Flask integration registered: %d scopes", len(self.config.scopes))
 
     def _get_bearer_token(self) -> Optional[str]:
@@ -244,7 +246,7 @@ class AgentAdmitFlask:
             return None
 
         if token.startswith(self.config.token_prefix_access):
-            ctx = self._validate_agent_token(token)
+            ctx = self._agent_ctx(token)
             return {"auth_type": "agent", **ctx}
         else:
             if self._verify_user_token:
@@ -253,35 +255,44 @@ class AgentAdmitFlask:
                 return {"auth_type": "user", "user": user, "scopes": ["*"], "connection": None}
             return None
 
-    def _verified_ctx(self, token: str, scope: str) -> dict:
-        """The verify answer for a scope gate: the outer consent gate's own
-        when it verified this very call for this scope, else a new one."""
+    def _agent_ctx(self, token: str, scope: Optional[str] = None) -> dict:
+        """The verify answer: an outer gate's own when it verified this very
+        call (for this scope, when one is asked for), else a new one."""
         call = g.get("_agentadmit_verified_call")
         if call is not None and call.answers(token, scope, _request_attestation(request)):
             return call.ctx
         return self._validate_agent_token(token, scope_used=scope)
 
-    def _report_after(self, audit_row_id: Optional[str]) -> None:
-        """Report this verified call once, when its response has been sent.
+    @staticmethod
+    def _answered_by_outer_gate(ctx: dict) -> bool:
+        outer = g.get("_agentadmit_verified_call")
+        return outer is not None and outer.ctx is ctx
 
-        Flask hands over the response it is about to send, so an ``abort()``
-        or a handled exception is reported by the status the agent received.
-        """
-        reported = g.setdefault("_agentadmit_reported_rows", set())
-        if not audit_row_id or audit_row_id in reported:
+    @contextlib.contextmanager
+    def _serving(self, token: str, scope: Optional[str], ctx: dict):
+        """While the view runs, gates and readers inside it reuse this call."""
+        if self._answered_by_outer_gate(ctx):
+            yield  # the outer gate ends the record itself
             return
-        reported.add(audit_row_id)
+        outer = g.get("_agentadmit_verified_call")
+        call = VerifiedCall(token, scope, _request_attestation(request), ctx)
+        g._agentadmit_verified_call = call
+        try:
+            yield
+        finally:
+            call.live = False
+            g._agentadmit_verified_call = outer
 
-        @after_this_request
-        def report_when_sent(response):
-            report = OutcomeReport(audit_row_id, response.status_code)
-            if response.is_streamed and not response.direct_passthrough:
-                chunks = response.response
-                response.response = report.watch(chunks)
-                if hasattr(chunks, "close"):
-                    response.call_on_close(chunks.close)
-            response.call_on_close(report.finish)
-            return response
+    def _report_when_sent(self, audit_row_id: Optional[str]) -> None:
+        """Have this verified call reported once, by the status really sent."""
+        if not audit_row_id:
+            return
+        reports = request.environ.get(OUTCOME_ENVIRON_KEY)
+        if reports is None:
+            logger.error("report_outcome=True has no effect: call init_app(app) on the app that serves this route.")
+            return
+        if all(r.audit_row_id != audit_row_id for r in reports):
+            reports.append(OutcomeReport(self.config, audit_row_id))
 
     def caller_consent(
         self,
@@ -328,7 +339,7 @@ class AgentAdmitFlask:
                 if not token or not token.startswith(self.config.token_prefix_access):
                     try:
                         g.agentadmit_caller = settle_non_agent(
-                            request, classify_non_agent, resolve_data_owner_id, scope_group, gate_human,
+                            self.config, request, classify_non_agent, resolve_data_owner_id, scope_group, gate_human,
                         )
                     except Refusal as e:
                         return jsonify(e.body), e.status
@@ -336,7 +347,7 @@ class AgentAdmitFlask:
 
                 try:
                     verified = self._validate_agent_token(token, scope_used=required_scope, consent_first=True)
-                    ctx = settle_external_agent(verified, required_scope, scope_group)
+                    ctx = settle_external_agent(self.config, verified, required_scope, scope_group)
                 except Refusal as e:
                     return jsonify(e.body), e.status
                 except RateLimitError:
@@ -355,15 +366,10 @@ class AgentAdmitFlask:
                     self._log_access(ctx, required_scope)
                 g.agent_ctx = ctx
                 g.agentadmit_caller = ctx
-                call = VerifiedCall(token, required_scope, _request_attestation(request), ctx)
-                g._agentadmit_verified_call = call
                 if report_outcome:
-                    self._report_after(ctx.get("audit_row_id"))
-                try:
+                    self._report_when_sent(ctx.get("audit_row_id"))
+                with self._serving(token, required_scope, ctx):
                     return f(*args, **kwargs)
-                finally:
-                    call.live = False
-                    g.pop("_agentadmit_verified_call", None)
             return wrapped
         return decorator
 
@@ -377,7 +383,7 @@ class AgentAdmitFlask:
                     return jsonify({"error": "invalid_token", "error_description": "AgentAdmit token required"}), 401
 
                 try:
-                    ctx = self._verified_ctx(token, scope)
+                    ctx = self._agent_ctx(token, scope)
                 except RateLimitError:
                     return jsonify({
                         "error": "rate_limited",
@@ -398,11 +404,13 @@ class AgentAdmitFlask:
                         "granted_scopes": ctx.get("scopes", []),
                     }), 403
 
-                self._log_access(ctx, scope)
+                if not self._answered_by_outer_gate(ctx):
+                    self._log_access(ctx, scope)  # a reused call is logged already
                 g.agent_ctx = ctx
                 if report_outcome:
-                    self._report_after(ctx.get("audit_row_id"))
-                return f(*args, **kwargs)
+                    self._report_when_sent(ctx.get("audit_row_id"))
+                with self._serving(token, scope, ctx):
+                    return f(*args, **kwargs)
             return wrapped
         return decorator
 
@@ -422,7 +430,7 @@ class AgentAdmitFlask:
                     return jsonify({"error": "invalid_token", "error_description": "AgentAdmit token required"}), 401
 
                 try:
-                    ctx = self._validate_agent_token(token)
+                    ctx = self._agent_ctx(token)
                 except RateLimitError:
                     return jsonify({
                         "error": "rate_limited",
@@ -442,7 +450,8 @@ class AgentAdmitFlask:
                     }), 403
 
                 g.agent_ctx = ctx
-                return f(*args, **kwargs)
+                with self._serving(token, None, ctx):
+                    return f(*args, **kwargs)
             return wrapped
         return decorator
 
@@ -456,7 +465,7 @@ class AgentAdmitFlask:
                     return f(*args, **kwargs)
 
                 try:
-                    ctx = self._verified_ctx(token, scope)
+                    ctx = self._agent_ctx(token, scope)
                 except RateLimitError:
                     return jsonify({
                         "error": "rate_limited",
@@ -476,11 +485,13 @@ class AgentAdmitFlask:
                         "granted_scopes": ctx.get("scopes", []),
                     }), 403
 
-                self._log_access(ctx, scope)
+                if not self._answered_by_outer_gate(ctx):
+                    self._log_access(ctx, scope)  # a reused call is logged already
                 g.agent_ctx = ctx
                 if report_outcome:
-                    self._report_after(ctx.get("audit_row_id"))
-                return f(*args, **kwargs)
+                    self._report_when_sent(ctx.get("audit_row_id"))
+                with self._serving(token, scope, ctx):
+                    return f(*args, **kwargs)
             return wrapped
         return decorator
 

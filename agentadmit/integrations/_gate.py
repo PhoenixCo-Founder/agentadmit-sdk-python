@@ -10,10 +10,10 @@ classify the caller from the structure of the credential, ask that class's own
 consent path, never read another class's preference, fail closed.
 """
 
-import inspect
 from typing import Callable, Optional
 
 from agentadmit.auth import _report_outcome_from_status
+from agentadmit.config import using_config
 from agentadmit.consent import check_consent
 
 
@@ -48,7 +48,7 @@ def parse_bearer(header) -> Optional[str]:
     return token if scheme.lower() == "bearer" and token else None
 
 
-def settle_external_agent(ctx: dict, required_scope: Optional[str], scope_group: Optional[str]) -> dict:
+def settle_external_agent(config, ctx: dict, required_scope: Optional[str], scope_group: Optional[str]) -> dict:
     """Consent, then scope, for a verified agent call. Returns the caller context.
 
     The hosted verdict decides. An absent or malformed one is resolved through
@@ -60,7 +60,8 @@ def settle_external_agent(ctx: dict, required_scope: Optional[str], scope_group:
         if not owner or not isinstance(owner, str):
             raise _unavailable("introspection carried no consent verdict and no resolvable data owner")
         try:
-            consent = check_consent(owner, "external_agent", scope_group)
+            with using_config(config):
+                consent = check_consent(owner, "external_agent", scope_group)
         except Exception as exc:
             raise _unavailable(str(exc))
     if consent.get("granted") is not True:
@@ -80,6 +81,7 @@ def settle_external_agent(ctx: dict, required_scope: Optional[str], scope_group:
 
 
 def settle_non_agent(
+    config,
     request,
     classify_non_agent: Optional[Callable],
     resolve_data_owner_id: Optional[Callable],
@@ -103,7 +105,8 @@ def settle_non_agent(
             else "resolve_data_owner_id is required when gate_human is set"
         )
     try:
-        verdict = check_consent(owner, caller_class, scope_group)
+        with using_config(config):
+            verdict = check_consent(owner, caller_class, scope_group)
     except Exception as exc:
         raise _unavailable(str(exc))
     if verdict.get("granted") is not True:
@@ -131,46 +134,111 @@ class VerifiedCall:
         self.ctx = ctx
         self.live = True
 
-    def answers(self, token: str, scope: str, attestation: Optional[str]) -> bool:
+    def answers(self, token: str, scope: Optional[str], attestation: Optional[str]) -> bool:
+        """True for this very call. ``scope`` None asks who is calling, which
+        any verification answers; a scope is answered only by a verification
+        that declared it."""
         return (
             self.live
             and self.token == token
-            and self.scope == scope
+            and (scope is None or self.scope == scope)
             and self.attestation == attestation
         )
 
 
 class OutcomeReport:
-    """Reports one verified call once, after its response has been sent.
+    """Reports one verified call, when the server closes a response it sent whole.
 
-    ``finish`` is called when the server closes the response. A streamed body
-    that stopped part way was not sent, so nothing is reported for it.
+    A body that stopped part way, or was never started, was not sent: nothing
+    is reported for it.
     """
 
-    def __init__(self, audit_row_id: str, status_code: int):
-        self._audit_row_id = audit_row_id
-        self._status_code = status_code
+    def __init__(self, config, audit_row_id: str):
+        self._config = config
+        self.audit_row_id = audit_row_id
         self._done = False
-        self._cut_short = False
+        self.complete = True
 
     def watch(self, chunks):
-        self._cut_short = True
+        self.complete = False
+        return self._watched(chunks)
+
+    def _watched(self, chunks):
         for chunk in chunks:
             yield chunk
-        self._cut_short = False
+        self.complete = True
 
-    async def watch_async(self, chunks):
-        self._cut_short = True
+    def watch_async(self, chunks):
+        self.complete = False
+        return self._watched_async(chunks)
+
+    async def _watched_async(self, chunks):
         async for chunk in chunks:
             yield chunk
-        self._cut_short = False
+        self.complete = True
 
-    def finish(self) -> None:
-        if self._done or self._cut_short:
+    def finish(self, status_code: Optional[int]) -> None:
+        if self._done or not self.complete:
             return
         self._done = True
-        _report_outcome_from_status(self._audit_row_id, self._status_code)
+        with using_config(self._config):
+            _report_outcome_from_status(self.audit_row_id, status_code)
 
 
 def is_async_iterable(value) -> bool:
-    return hasattr(value, "__aiter__") or inspect.isasyncgen(value)
+    return hasattr(value, "__aiter__")
+
+
+OUTCOME_ENVIRON_KEY = "agentadmit.outcome_reports"
+
+
+class OutcomeWSGI:
+    """Outside the framework: sees the status and the body the server really gets.
+
+    Hooks that change or replace a response, error handlers and file responses
+    are all behind this point. A request without a report asked for passes
+    through untouched.
+    """
+
+    def __init__(self, wsgi_app):
+        self._wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        reports = environ[OUTCOME_ENVIRON_KEY] = []
+        sent = {}
+
+        def start(status, headers, *exc_info):
+            sent["status"] = int(status.split(" ", 1)[0])
+            return start_response(status, headers, *exc_info)
+
+        body = self._wsgi_app(environ, start)
+        return _SentBody(body, reports, sent) if reports else body
+
+
+class _SentBody:
+    def __init__(self, body, reports, sent):
+        self._body = body
+        self._chunks = iter(body)
+        self._reports = reports
+        self._sent = sent
+        self._complete = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            self._complete = True
+            raise
+
+    def close(self):
+        try:
+            close = getattr(self._body, "close", None)
+            if close is not None:
+                close()
+        finally:
+            for report in self._reports:
+                report.complete = self._complete
+                report.finish(self._sent.get("status"))

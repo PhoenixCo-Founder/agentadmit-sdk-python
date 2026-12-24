@@ -42,7 +42,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from agentadmit.config import get_config
-from agentadmit.auth import _mark_outcome_report, get_agentadmit_user, security
+from agentadmit.auth import _mark_outcome_report, _share_granted_context, get_agentadmit_user, security
 from agentadmit.consent import check_consent
 
 NON_AGENT_CLASSES = ("human_session", "in_app_ai")
@@ -172,6 +172,8 @@ def caller_consent(
                         "granted_scopes": agent_ctx.get("scopes", []),
                     },
                 )
+            agent_ctx["consent"] = consent
+            _share_granted_context(request, credentials.credentials, required_scope, agent_ctx)
             if report_outcome:
                 _mark_outcome_report(request, agent_ctx.get("audit_row_id"))
             return {"auth_type": "agent", "caller_class": "external_agent", **agent_ctx, "consent": consent}
