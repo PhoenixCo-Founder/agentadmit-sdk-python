@@ -246,7 +246,9 @@ def test_a_person_goes_on_to_the_app(kit, hosted, headers):
     assert (hosted.verifies, hosted.checks, hosted.outcomes) == ([], [], [])
 
 
-@pytest.mark.parametrize("ledger,expected", [({"granted": True}, 200), ({"granted": False}, 403), (RuntimeError("x"), 503)])
+@pytest.mark.parametrize("ledger,expected", [
+    ({"granted": True}, 200), ({"granted": False}, 403), ({"granted": "yes"}, 403), (RuntimeError("x"), 503),
+])
 @pytest.mark.parametrize("caller_class", ["in_app_ai", "human_session"])
 def test_in_app_ai_and_gated_person_ask_their_own_path(kit, hosted, ledger, expected, caller_class):
     hosted.ledger = ledger
@@ -491,12 +493,13 @@ def test_a_denied_consent_first_answer_never_serves_another_gate(fast, hosted):
 
     fast()  # loads the config
     hosted.consent = {"granted": False, "source": "setting"}
-    request = SimpleNamespace(state=SimpleNamespace(), headers={}, url=SimpleNamespace(path="/x"), method="POST")
     creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="ag_at_x")
-    get_agentadmit_user(creds, request=request, scope_used=SCOPE, consent_first=True)
-    get_agentadmit_user(creds, request=request, scope_used=SCOPE)
-    get_agentadmit_user(creds, request=request)
-    assert [v.get("consent_first") for v in hosted.verifies] == [True, None, None]
+    for later in ({"scope_used": SCOPE}, {}):
+        hosted.verifies.clear()
+        request = SimpleNamespace(state=SimpleNamespace(), headers={}, url=SimpleNamespace(path="/x"), method="POST")
+        get_agentadmit_user(creds, request=request, scope_used=SCOPE, consent_first=True)
+        get_agentadmit_user(creds, request=request, **later)
+        assert [v.get("consent_first") for v in hosted.verifies] == [True, None]
 
 
 def test_the_status_mapping():
