@@ -313,7 +313,7 @@ def test_fastapi_outcome_reporting_uses_final_response_status(monkeypatch):
 
     res = TestClient(app).post("/api/x", headers={"Authorization": "Bearer ag_at_x"})
     assert res.status_code == 503
-    assert captured == [{"outcome": "failed", "status_class": "5xx"}]
+    assert captured == [{"outcome": "unknown", "status_class": "5xx"}]
 
 
 def test_get_agentadmit_user_accepts_custom_gate_telemetry(monkeypatch):

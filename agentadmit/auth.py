@@ -402,9 +402,17 @@ def status_class_for(status_code: Optional[int]) -> Optional[str]:
 
 
 def outcome_for_status(status_code: Optional[int]) -> Optional[str]:
+    """What the automatic option reports for a response status.
+
+    Below 400 ``executed``, 400 to 499 ``failed``, 500 to 599 ``unknown``
+    (1.17.0; ``failed`` before). None for anything that is not a status.
+    """
     klass = status_class_for(status_code)
     if klass is None:
         return None
+    if status_code >= 500:
+        # A server error does not say whether the change was stored (1.17.0).
+        return "unknown"
     return "executed" if status_code < 400 else "failed"
 
 
@@ -455,12 +463,32 @@ def _report_outcome_from_status(audit_row_id: Optional[str], status_code: Option
         logger.error("AgentAdmit outcome report failed: %s", exc)
 
 
+_warned_no_outcome_middleware = False
+
+
 def _mark_outcome_report(request, audit_row_id: Optional[str]) -> None:
+    """Ask ``AgentAdmitMiddleware`` to report this verified call's outcome.
+
+    Rows are kept by id, so two gates that share one verified call report it
+    once.
+    """
+    global _warned_no_outcome_middleware
     if request is None or not audit_row_id:
         return
     try:
-        request.state.agentadmit_report_outcome = True
-        request.state.agentadmit_outcome_audit_row_id = audit_row_id
+        state = request.state
+        if not getattr(state, "agentadmit_outcome_middleware", False) and not _warned_no_outcome_middleware:
+            _warned_no_outcome_middleware = True
+            logger.error(
+                "report_outcome=True has no effect: AgentAdmitMiddleware is not installed, "
+                "so the response status is never seen. Add the middleware or call report_outcome()."
+            )
+        rows = getattr(state, "agentadmit_outcome_audit_row_ids", None)
+        if not isinstance(rows, list):
+            rows = []
+            state.agentadmit_outcome_audit_row_ids = rows
+        if audit_row_id not in rows:
+            rows.append(audit_row_id)
     except Exception:
         return
 
@@ -800,6 +828,27 @@ def get_agentadmit_user(
     )
 
 
+def _serve_later_gates(cache: dict, cache_key: tuple, context: dict) -> None:
+    """Let one verified call answer the later dependencies of the same request.
+
+    A consent-first verification that was granted answers a scope gate that
+    declares the same call (1.17.0); a scope-aware one also answers a generic
+    dependency. Never the other way round, and never for a denied consent.
+    """
+    token, scope_used, _, attestation = cache_key[:4]
+    cache.setdefault((token, scope_used, False) + cache_key[3:], context)
+    if scope_used is not None:
+        cache.setdefault((token, None, False, attestation, None, None, None), context)
+
+
+def _share_granted_context(request, token: str, scope_used: Optional[str], context: dict) -> None:
+    """The consent gate settled this call itself, through the Consent Ledger."""
+    cache = getattr(getattr(request, "state", None), "_agentadmit_ctx_cache", None)
+    if isinstance(cache, dict):
+        key = (token, scope_used, True, _request_attestation(request), None, None, None)
+        _serve_later_gates(cache, key, context)
+
+
 def _authenticate_agent(
     credentials: Optional[HTTPAuthorizationCredentials],
     request: Request = None,
@@ -1063,12 +1112,8 @@ def _authenticate_agent(
                 cache = {}
                 request.state._agentadmit_ctx_cache = cache
             cache[cache_key] = context
-            # A scope-aware verification contains everything a later generic
-            # dependency needs. The reverse is not true: a generic verify did
-            # not declare the exercised scope and must never satisfy a later
-            # scope-aware dependency from cache.
-            if scope_used is not None:
-                cache.setdefault((token, None, False), context)
+            if not consent_first or (context.get("consent") or {}).get("granted") is True:
+                _serve_later_gates(cache, cache_key, context)
         except Exception:
             pass
 
