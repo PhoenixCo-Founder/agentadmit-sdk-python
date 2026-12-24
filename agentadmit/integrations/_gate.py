@@ -122,19 +122,20 @@ class VerifiedCall:
     """One verified agent call, for the gates nested inside the one that made it.
 
     ``live`` is True only while the view behind the outer gate runs. A record
-    that outlives its call would let a later one skip verification.
+    that outlives its call would let a later one skip verification. ``call``
+    is what else the verification declared: method, path and attestation.
     """
 
-    __slots__ = ("token", "scope", "attestation", "ctx", "live")
+    __slots__ = ("token", "scope", "call", "ctx", "live")
 
-    def __init__(self, token: str, scope: Optional[str], attestation: Optional[str], ctx: dict):
+    def __init__(self, token: str, scope: Optional[str], call: tuple, ctx: dict):
         self.token = token
         self.scope = scope
-        self.attestation = attestation
+        self.call = call
         self.ctx = ctx
         self.live = True
 
-    def answers(self, token: str, scope: Optional[str], attestation: Optional[str]) -> bool:
+    def answers(self, token: str, scope: Optional[str], call: tuple) -> bool:
         """True for this very call. ``scope`` None asks who is calling, which
         any verification answers; a scope is answered only by a verification
         that declared it."""
@@ -142,15 +143,15 @@ class VerifiedCall:
             self.live
             and self.token == token
             and (scope is None or self.scope == scope)
-            and self.attestation == attestation
+            and self.call == call
         )
 
 
 class OutcomeReport:
     """Reports one verified call, when the server closes a response it sent whole.
 
-    A body that stopped part way, or was never started, was not sent: nothing
-    is reported for it.
+    A body that was watched and stopped part way, or was never started, was
+    not sent: nothing is reported for it.
     """
 
     def __init__(self, config, audit_row_id: str):

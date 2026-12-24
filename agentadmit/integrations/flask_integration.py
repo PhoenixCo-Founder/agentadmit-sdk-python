@@ -255,17 +255,29 @@ class AgentAdmitFlask:
                 return {"auth_type": "user", "user": user, "scopes": ["*"], "connection": None}
             return None
 
+    # The record lives on this request, not on ``g``: a view that calls its own
+    # app shares ``g`` with the inner request. The key names this instance.
+    @property
+    def _call_key(self) -> str:
+        return f"agentadmit.verified_call.{id(self)}"
+
+    def _outer_call(self) -> Optional[VerifiedCall]:
+        return request.environ.get(self._call_key)
+
+    @staticmethod
+    def _this_call() -> tuple:
+        return request.method, request.path, _request_attestation(request)
+
     def _agent_ctx(self, token: str, scope: Optional[str] = None) -> dict:
         """The verify answer: an outer gate's own when it verified this very
         call (for this scope, when one is asked for), else a new one."""
-        call = g.get("_agentadmit_verified_call")
-        if call is not None and call.answers(token, scope, _request_attestation(request)):
+        call = self._outer_call()
+        if call is not None and call.answers(token, scope, self._this_call()):
             return call.ctx
         return self._validate_agent_token(token, scope_used=scope)
 
-    @staticmethod
-    def _answered_by_outer_gate(ctx: dict) -> bool:
-        outer = g.get("_agentadmit_verified_call")
+    def _answered_by_outer_gate(self, ctx: dict) -> bool:
+        outer = self._outer_call()
         return outer is not None and outer.ctx is ctx
 
     @contextlib.contextmanager
@@ -274,14 +286,14 @@ class AgentAdmitFlask:
         if self._answered_by_outer_gate(ctx):
             yield  # the outer gate ends the record itself
             return
-        outer = g.get("_agentadmit_verified_call")
-        call = VerifiedCall(token, scope, _request_attestation(request), ctx)
-        g._agentadmit_verified_call = call
+        outer = self._outer_call()
+        call = VerifiedCall(token, scope, self._this_call(), ctx)
+        request.environ[self._call_key] = call
         try:
             yield
         finally:
             call.live = False
-            g._agentadmit_verified_call = outer
+            request.environ[self._call_key] = outer
 
     def _report_when_sent(self, audit_row_id: Optional[str]) -> None:
         """Have this verified call reported once, by the status really sent."""

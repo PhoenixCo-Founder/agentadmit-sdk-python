@@ -307,11 +307,15 @@ def _view_verifies_itself(request) -> bool:
     return _verifies(match.func, request)
 
 
+def _this_call(request) -> tuple:
+    return getattr(request, "method", None), getattr(request, "path", None), _request_attestation(request)
+
+
 def _agent_ctx(token: str, request, scope: Optional[str] = None) -> dict:
     """The verify answer: an outer gate's own when it verified this very call
     (for this scope, when one is asked for), else a new one."""
     call = getattr(request, "_agentadmit_verified_call", None)
-    if call is not None and call.answers(token, scope, _request_attestation(request)):
+    if call is not None and call.answers(token, scope, _this_call(request)):
         return call.ctx
     return _validate_agent_token(token, request=request, scope_used=scope)
 
@@ -328,7 +332,7 @@ def _serving(request, token: str, scope: Optional[str], ctx: dict):
         yield  # the outer gate ends the record itself
         return
     outer = getattr(request, "_agentadmit_verified_call", None)
-    call = VerifiedCall(token, scope, _request_attestation(request), ctx)
+    call = VerifiedCall(token, scope, _this_call(request), ctx)
     request._agentadmit_verified_call = call
     try:
         yield
@@ -343,6 +347,9 @@ def _view_then_report(view_func, request, args, kwargs, audit_row_id: Optional[s
     With the middleware installed the report carries the status Django really
     sends, a raised ``Http404`` or an unhandled exception included. Without it
     only a response the view returned can be seen.
+
+    Django does not say whether an ordinary (not streamed) body reached the
+    client: for those the report is the status the app answered with.
     """
     rows = getattr(request, "_agentadmit_outcome_rows", None)
     if rows is None:

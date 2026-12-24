@@ -172,8 +172,12 @@ def caller_consent(
                         "granted_scopes": agent_ctx.get("scopes", []),
                     },
                 )
-            agent_ctx["consent"] = consent
-            _share_granted_context(request, credentials.credentials, required_scope, agent_ctx)
+            # A copy, for scope gates and readers only: another consent gate on
+            # this route still finds the verify answer without a verdict and
+            # asks the Ledger for its own scope group.
+            _share_granted_context(
+                request, credentials.credentials, required_scope, {**agent_ctx, "consent": consent},
+            )
             if report_outcome:
                 _mark_outcome_report(request, agent_ctx.get("audit_row_id"))
             return {"auth_type": "agent", "caller_class": "external_agent", **agent_ctx, "consent": consent}

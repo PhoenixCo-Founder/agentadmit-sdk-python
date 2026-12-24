@@ -52,6 +52,7 @@ class Hosted:
         self.ledger = {"granted": True, "source": "setting"}
         self.outcome_status = 201
         self.presence = None
+        self.ledger_for = {}
 
     def post(self, url, headers=None, json=None, timeout=None, **_):
         req = httpx.Request("POST", url)
@@ -75,6 +76,8 @@ class Hosted:
 
     def call(self, method, route, json=None, **_):
         self.checks.append(json)
+        if json.get("scope_group") in self.ledger_for:
+            return httpx.Response(200, json=self.ledger_for[json["scope_group"]], request=httpx.Request(method, "https://x"))
         if isinstance(self.ledger, Exception):
             raise self.ledger
         return httpx.Response(200, json=self.ledger, request=httpx.Request(method, "https://x" + route))
@@ -334,8 +337,40 @@ def test_flask_the_view_reads_the_caller_without_a_second_verify(config_path, ho
     kit = FlaskKit(config_path)
     for outer in (kit.gate(required_scope=SCOPE), kit.scope_gate(SCOPE)):
         hosted.verifies.clear()
-        kit.run([outer], inside=lambda: {"who": kit.aa.get_current_user_or_agent()["user"]["user_id"]})
+        got = kit.run([outer], inside=lambda: {"who": kit.aa.get_current_user_or_agent()["user"]["user_id"]})
+        assert (got[0], json.loads(got[1])) == (200, {"who": "u1"})
         assert len(hosted.verifies) == 1
+
+
+def test_flask_a_request_made_inside_the_view_verifies_itself(config_path, hosted):
+    kit = FlaskKit(config_path)
+    app = Flask(__name__)
+    kit.aa.init_app(app)
+    inner_status = []
+
+    @app.post("/outer")
+    @kit.gate(required_scope=SCOPE)
+    def outer():
+        for where in ("/inner", "/outer-again"):
+            with app.test_client().post(where, headers=AGENT) as res:
+                inner_status.append(res.status_code)
+                res.get_data()
+        return "ok"
+
+    for where in ("/inner", "/outer-again"):
+        app.add_url_rule(where, where, kit.scope_gate(SCOPE, report_outcome=True)(lambda: "ok"), methods=["POST"])
+    assert app.test_client().post("/outer", headers=AGENT).status_code == 200
+    assert inner_status == [200, 200]
+    assert [v["endpoint"] for v in hosted.verifies] == ["/outer", "/inner", "/outer-again"]
+    assert hosted.outcomes == [("row-2", "executed", "2xx"), ("row-3", "executed", "2xx")]
+
+
+def test_a_record_answers_only_the_call_it_was_made_for():
+    record = _gate.VerifiedCall("t", SCOPE, ("POST", "/x", None), {})
+    assert record.answers("t", SCOPE, ("POST", "/x", None)) and record.answers("t", None, ("POST", "/x", None))
+    for other in (("PUT", "/x", None), ("POST", "/y", None), ("POST", "/x", "att")):
+        assert not record.answers("t", SCOPE, other)
+    assert not record.answers("t2", SCOPE, ("POST", "/x", None))
 
 
 def test_an_inner_gate_for_another_scope_verifies_itself(kit, hosted):
@@ -497,7 +532,7 @@ def test_the_record_of_a_verified_call_ends_with_the_call(kit, hosted):
     finally:
         kit_module.VerifiedCall = original
     assert [r.live for r in records] == [False, False]
-    assert not records[0].answers("ag_at_x", SCOPE, None)
+    assert not records[0].answers("ag_at_x", SCOPE, ("POST", "/x", None))
     assert len(hosted.verifies) == 2
 
 
@@ -631,8 +666,21 @@ def test_fastapi_both_gates_verify_once_and_report_once(fast, hosted):
 
 def test_fastapi_a_grant_from_the_ledger_serves_later_dependencies(fast, hosted):
     hosted.consent = None
-    fast(caller_consent(required_scope=SCOPE, report_outcome=True), require_scope(SCOPE, report_outcome=True), get_agentadmit_user)
-    assert (len(hosted.verifies), len(hosted.checks), len(hosted.outcomes)) == (1, 1, 1)
+    assert fast(
+        caller_consent(required_scope=SCOPE, report_outcome=True), require_scope(SCOPE, report_outcome=True), get_agentadmit_user,
+    ) == 200
+    assert (len(hosted.verifies), len(hosted.checks)) == (1, 1)
+    assert hosted.outcomes == [("row-1", "executed", "2xx")]
+
+
+def test_fastapi_each_consent_group_gets_its_own_answer(fast, hosted):
+    hosted.consent = None
+    hosted.ledger_for = {"open": {"granted": True}, "closed": {"granted": False}}
+    assert fast(
+        caller_consent(required_scope=SCOPE, scope_group="open"), caller_consent(required_scope=SCOPE, scope_group="closed"),
+    ) == 403
+    assert [c["scope_group"] for c in hosted.checks] == ["open", "closed"]
+    assert len(hosted.verifies) == 1
 
 
 def test_fastapi_says_so_when_no_middleware_can_report(fast, hosted, caplog):
