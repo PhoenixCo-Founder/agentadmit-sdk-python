@@ -935,6 +935,10 @@ def _authenticate_agent(
     # Per-request introspection cache: two scope dependencies on one route
     # must not double-verify (and double-bill). Keyed by token.
     action_attestation_id = _request_attestation(request)
+    # Keyed by what is sent: a summary the verify call cuts, or leaves out, is
+    # cut here first, so a custom gate and require_scope share one call.
+    action_summary = (_cap_summary(action_summary) or None) if action_summary else None
+    request_digest = request_digest or None
     # ``action_money`` is the tuple already read by ``_read_action_money``
     # (1.17.0); a call with other money never shares a cached verdict.
     cache_key = (token, scope_used, bool(consent_first), action_attestation_id, request_digest, action_summary, _money_cache_key(action_money))

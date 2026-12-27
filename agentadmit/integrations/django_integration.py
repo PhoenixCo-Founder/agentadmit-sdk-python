@@ -475,7 +475,8 @@ def caller_consent(
     """Decorator: caller-identity consent, then scope, at one view (1.17.0).
 
     The gate for a view an agent may call. An agent call is verified once (the
-    middleware leaves it to this gate), and the data owner's own choice about
+    middleware leaves it to this gate; a scope gate behind it that names a
+    scope this gate does not verifies once more), and the data owner's own choice about
     external agents is decided before the scope: ``require_scope`` and
     ``require_scope_if_agent`` alone do not read that choice.
 

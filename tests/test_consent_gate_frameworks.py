@@ -1092,6 +1092,18 @@ def test_fastapi_an_apps_own_consent_first_gate_serves_later_dependencies(fast, 
     assert len(hosted.verifies) == 1
 
 
+@pytest.mark.parametrize("own, managed", [
+    ("\U0001F600" * 150, "\U0001F600" * 150), ("", None),
+])
+def test_fastapi_an_apps_own_gate_shares_the_call_it_words_the_same(fast, hosted, own, managed):
+    async def gate(request: Request, credentials=Depends(auth_mod.security)):
+        get_agentadmit_user(credentials, request=request, scope_used=SCOPE, consent_first=True,
+                            request_digest=auth_mod.request_digest_for(await request.body()), action_summary=own)
+
+    assert fast(gate, require_scope(SCOPE, action_summary=lambda body, request: managed)) == 200
+    assert len(hosted.verifies) == 1
+
+
 def test_fastapi_a_reader_of_another_call_keeps_its_own_verdict(fast, hosted):
     hosted.scopes = [SCOPE, "delete:x"]
     hosted.ledger_for = {"g": {"granted": True, "source": "g"}}

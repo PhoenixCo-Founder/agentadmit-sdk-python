@@ -391,8 +391,9 @@ class AgentAdmitFlask:
     ):
         """Decorator: caller-identity consent, then scope, at one endpoint (1.17.0).
 
-        The gate for a route an agent may call. An agent call is verified once,
-        and the data owner's own choice about external agents is decided before
+        The gate for a route an agent may call. An agent call is verified once
+        (once more by a scope gate behind it that names a scope this gate does
+        not), and the data owner's own choice about external agents is decided before
         the scope: ``require_scope`` and ``require_scope_if_agent`` alone do
         not read that choice.
 

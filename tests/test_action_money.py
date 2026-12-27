@@ -367,6 +367,27 @@ def test_no_token_means_no_callback_and_no_body_read(hosted):
     assert hosted["bodies"] == []
 
 
+def test_without_a_token_the_dependency_never_asks_for_the_body(hosted):
+    import asyncio
+    import inspect
+    from types import SimpleNamespace
+
+    reads = []
+
+    async def body():
+        reads.append(1)
+        return b"{}"
+
+    _client(action_summary=lambda body, request: "Pay")  # loads the config
+    dependency = auth_mod.require_scope("write:payments", action_summary=lambda body, request: "Pay")
+    request = SimpleNamespace(state=SimpleNamespace(), headers={}, url=SimpleNamespace(path="/x"), method="POST", body=body)
+    with pytest.raises(auth_mod.HTTPException) as refused:
+        result = dependency(request=request, credentials=None)
+        if inspect.isawaitable(result):
+            asyncio.run(result)
+    assert (refused.value.status_code, reads) == (401, [])
+
+
 def test_the_money_callable_runs_off_the_event_loop(hosted):
     import asyncio
 
