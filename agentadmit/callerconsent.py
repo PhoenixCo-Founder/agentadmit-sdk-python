@@ -36,6 +36,7 @@ authenticated (hosted introspection); the in_app_ai path always evaluates the
 ledger.
 """
 
+import logging
 from typing import Callable, Optional
 
 from fastapi import Depends, HTTPException, Request
@@ -43,7 +44,9 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from agentadmit.config import get_config
 from agentadmit.auth import _mark_outcome_report, _share_granted_context, get_agentadmit_user, security
-from agentadmit.consent import agent_consent_verdict, check_consent
+from agentadmit.consent import CALLER_CLASSES, agent_consent_verdict, check_consent
+
+logger = logging.getLogger(__name__)
 
 NON_AGENT_CLASSES = ("human_session", "in_app_ai")
 
@@ -112,11 +115,22 @@ def caller_consent(
             ...
     """
 
+    unknown_class_logged = False
+
     def dependency(
         request: Request,
         credentials: HTTPAuthorizationCredentials = Depends(security),
     ) -> dict:
+        nonlocal unknown_class_logged
         caller_class = classify_caller(credentials, classify_non_agent, request)
+        if caller_class not in CALLER_CLASSES and not unknown_class_logged:
+            unknown_class_logged = True
+            # The value itself is not logged: it may come from a credential.
+            logger.error(
+                "classify_non_agent returned a value (%s) that is neither 'human_session' nor 'in_app_ai'; "
+                "such callers are treated as human sessions. An async classifier is not supported.",
+                type(caller_class).__name__,
+            )
 
         # ── external_agent: hosted introspection carries the verdict + scopes ──
         if caller_class == "external_agent":
@@ -164,11 +178,11 @@ def caller_consent(
                         "granted_scopes": agent_ctx.get("scopes", []),
                     },
                 )
-            # A copy, for scope gates and readers only: another consent gate on
+            # For scope gates and readers only: another consent gate on
             # this route still finds the verify answer without a verdict and
             # asks the Ledger for its own scope group.
             _share_granted_context(
-                request, credentials.credentials, required_scope, {**agent_ctx, "consent": consent},
+                request, credentials.credentials, required_scope, agent_ctx, consent,
             )
             if report_outcome:
                 _mark_outcome_report(request, agent_ctx.get("audit_row_id"))
@@ -187,7 +201,7 @@ def caller_consent(
             except Exception as exc:
                 # Fail closed: an unreachable or erroring ledger denies, never allows.
                 raise HTTPException(status_code=503, detail={"error": "consent_unavailable", "error_description": str(exc)})
-            if not verdict.get("granted"):
+            if verdict.get("granted") is not True:
                 raise HTTPException(
                     status_code=403,
                     detail={"error": "consent_not_granted", "caller_class": "in_app_ai", "source": verdict.get("source")},
@@ -206,7 +220,7 @@ def caller_consent(
                 verdict = check_consent(owner, "human_session", scope_group)
             except Exception as exc:
                 raise HTTPException(status_code=503, detail={"error": "consent_unavailable", "error_description": str(exc)})
-            if not verdict.get("granted"):
+            if verdict.get("granted") is not True:
                 raise HTTPException(
                     status_code=403,
                     detail={"error": "consent_not_granted", "caller_class": "human_session", "source": verdict.get("source")},

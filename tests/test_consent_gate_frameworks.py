@@ -5,6 +5,7 @@ counts them, so "verified once" and "reported once" are measured on the wire.
 """
 
 import json
+from json import dumps
 from unittest.mock import MagicMock
 
 import django
@@ -24,7 +25,7 @@ from django.test import RequestFactory
 from django.urls import path
 from django.utils.decorators import method_decorator
 from django.views import View
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from flask import Flask, Response, abort, g, send_file, stream_with_context
@@ -34,7 +35,7 @@ import agentadmit.auth as auth_mod
 import agentadmit.consent as consent_mod
 import agentadmit.middleware as mw_mod
 from agentadmit import AgentAdmitMiddleware, caller_consent, require_scope
-from agentadmit.auth import get_agentadmit_user, outcome_for_status
+from agentadmit.auth import get_agentadmit_user, outcome_for_status, require_presence
 from agentadmit.config import load_config
 from agentadmit.integrations import _gate, django_integration as di, flask_integration as fi
 from agentadmit.storage import MemoryStorage
@@ -54,6 +55,7 @@ class Hosted:
         self.outcome_status = 201
         self.presence = None
         self.ledger_for = {}
+        self.row = "row-{}"
 
     def post(self, url, headers=None, json=None, timeout=None, **_):
         req = httpx.Request("POST", url)
@@ -61,7 +63,7 @@ class Hosted:
             self.verifies.append(json)
             body = {
                 "active": True, "user_id": "u1", "connection_id": "c1", "scopes": self.scopes,
-                "audit_row_id": f"row-{len(self.verifies)}",
+                "audit_row_id": self.row and self.row.format(len(self.verifies)),
             }
             if self.presence is not None:
                 body["presence"] = self.presence
@@ -78,10 +80,10 @@ class Hosted:
     def call(self, method, route, json=None, **_):
         self.checks.append(json)
         if json.get("scope_group") in self.ledger_for:
-            return httpx.Response(200, json=self.ledger_for[json["scope_group"]], request=httpx.Request(method, "https://x"))
+            return httpx.Response(200, content=dumps(self.ledger_for[json["scope_group"]]), request=httpx.Request(method, "https://x"))
         if isinstance(self.ledger, Exception):
             raise self.ledger
-        return httpx.Response(200, json=self.ledger, request=httpx.Request(method, "https://x" + route))
+        return httpx.Response(200, content=dumps(self.ledger), request=httpx.Request(method, "https://x" + route))
 
 
 @pytest.fixture()
@@ -233,7 +235,7 @@ def test_missing_scope_is_refused(kit, hosted):
 
 
 @pytest.mark.parametrize("ledger,expected", [
-    ({"granted": True}, 200), ({"granted": False}, 403), (RuntimeError("down"), 503), ({"granted": "yes"}, 403),
+    ({"granted": True}, 200), ({"granted": False}, 403), (RuntimeError("down"), 503), ({"granted": "yes"}, 503),
 ])
 def test_absent_verdict_is_settled_by_the_ledger(kit, hosted, ledger, expected):
     hosted.consent, hosted.ledger = None, ledger
@@ -261,7 +263,7 @@ def test_a_person_goes_on_to_the_app(kit, hosted, headers):
 
 
 @pytest.mark.parametrize("ledger,expected", [
-    ({"granted": True}, 200), ({"granted": False}, 403), ({"granted": "yes"}, 403), (RuntimeError("x"), 503),
+    ({"granted": True}, 200), ({"granted": False}, 403), ({"granted": "yes"}, 503), (RuntimeError("x"), 503),
 ])
 @pytest.mark.parametrize("caller_class", ["in_app_ai", "human_session"])
 def test_in_app_ai_and_gated_person_ask_their_own_path(kit, hosted, ledger, expected, caller_class):
@@ -498,6 +500,43 @@ def test_flask_requests_in_one_app_context_do_not_inherit_a_caller(config_path, 
         assert g.agent_ctx["audit_row_id"] == "row-1"  # still there to read after the request
         app.test_client().post("/x")
     assert seen == [("row-1", None, None), (None, None, None)]
+
+
+def test_flask_two_open_bodies_in_one_app_context_read_their_own_caller(config_path, hosted):
+    kit = FlaskKit(config_path)
+    app = Flask(__name__)
+    kit.aa.init_app(app)
+    seen = []
+
+    @app.post("/x")
+    @kit.gate(required_scope=SCOPE)
+    def x():
+        def rows():
+            try:
+                for _ in range(2):
+                    seen.append(_identity())
+                    yield "a"
+            finally:
+                seen.append(_identity())
+        return Response(rows())
+
+    def send(headers):
+        environ = EnvironBuilder(path="/x", method="POST", headers=headers).get_environ()
+        return app.wsgi_app(environ, lambda *a: None)
+
+    with app.app_context():
+        for first, second, one, two in (
+            (AGENT, {}, ("row-1", "row-1", "external_agent"), (None, None, "human_session")),
+            ({}, AGENT, (None, None, "human_session"), ("row-2", "row-2", "external_agent")),
+        ):
+            a, b = send(first), send(second)
+            assert _identity() == two  # the last request's, to read afterwards
+            for body, own in ((a, one), (b, two)):
+                seen.clear()
+                assert next(iter(body)) == b"a"
+                body.close()
+                assert seen == [own, own]
+                assert _identity() == two
 
 
 def test_flask_after_request_still_reads_the_caller(config_path, hosted):
@@ -833,7 +872,6 @@ GROUP_CASES = [
     # inline verdict, the group's own answer -> status, groups asked
     (True, {"granted": True, "source": "setting"}, 200, ["g"]),
     (True, {"granted": False, "source": "setting"}, 403, ["g"]),
-    (True, {"granted": "true"}, 403, ["g"]),
     (False, {"granted": True, "source": "setting"}, 403, []),
     (None, {"granted": True, "source": "setting"}, 200, ["g"]),
     (None, {"granted": False, "source": "setting"}, 403, ["g"]),
@@ -874,14 +912,17 @@ def test_fastapi_a_group_nobody_can_answer_for_is_refused(fast, hosted):
     assert fast(caller_consent(required_scope=SCOPE, scope_group="g")) == 503
 
 
-@pytest.mark.parametrize("body", [None, [], "yes", True])
+NO_VERDICT = [None, [], "yes", True, {}, {"granted": "false"}, {"granted": "true"}, {"granted": 1}, {"granted": None}]
+
+
+@pytest.mark.parametrize("body", NO_VERDICT)
 def test_an_answer_that_is_no_verdict_is_unavailable(kit, hosted, body):
     hosted.ledger_for = {"g": body}
     status, sent = kit.run([kit.gate(required_scope=SCOPE, scope_group="g")])[:2]
     assert (status, json.loads(sent)["error"]) == (503, "consent_unavailable")
 
 
-@pytest.mark.parametrize("body", [None, [], "yes", True])
+@pytest.mark.parametrize("body", NO_VERDICT)
 def test_fastapi_an_answer_that_is_no_verdict_is_unavailable(fast, hosted, body):
     hosted.ledger_for = {"g": body}
     assert fast(caller_consent(required_scope=SCOPE, scope_group="g")) == 503
@@ -904,6 +945,53 @@ def test_fastapi_later_readers_see_the_verdict_that_decided(fast, hosted, inline
     assert (seen, len(hosted.verifies)) == (["b", "b"], 1)
 
 
+def test_fastapi_a_reader_kept_from_before_sees_the_last_verdict(fast, hosted):
+    hosted.presence = {"verified": True}
+    hosted.ledger_for = {"a": {"granted": True, "source": "a"}, "b": {"granted": True, "source": "b"}}
+    seen = []
+
+    def read(ctx=Depends(get_agentadmit_user), scoped=Depends(require_scope(SCOPE))):
+        seen.extend([ctx["consent"]["source"], scoped["consent"]["source"], ctx["audit_row_id"]])
+
+    first, second = (caller_consent(required_scope=SCOPE, scope_group=n) for n in ("a", "b"))
+    assert fast(first, require_presence(), require_scope(SCOPE), second, read) == 200
+    assert (seen, len(hosted.verifies)) == (["b", "b", "row-1"], 1)
+
+
+@pytest.mark.parametrize("person", ["in_app_ai", "human_session"])
+@pytest.mark.parametrize("body", NO_VERDICT + ["denied"])
+def test_fastapi_a_caller_without_a_token_needs_a_true_verdict(fast, hosted, person, body):
+    hosted.ledger = {"granted": False} if body == "denied" else body
+    gate = caller_consent(classify_non_agent=lambda r: person, resolve_data_owner_id=lambda r: "u1", gate_human=True)
+    assert fast(gate, headers={}) == (403 if body == "denied" else 503)
+
+
+async def _async_class(_request):
+    return "in_app_ai"
+
+
+@pytest.mark.filterwarnings("ignore:coroutine")
+@pytest.mark.parametrize("classify", [lambda r: "robot", lambda r: None, _async_class])
+def test_fastapi_an_unknown_class_is_a_person_and_logged_once(fast, hosted, caplog, classify):
+    gate = caller_consent(classify_non_agent=classify)
+    seen = []
+
+    def read(ctx=Depends(gate)):
+        seen.append(ctx)
+
+    assert [fast(read, headers={}), fast(read, headers={})] == [200, 200]
+    assert seen == [{"auth_type": "user", "caller_class": "human_session"}] * 2
+    said = [r.getMessage() for r in caplog.records if "classify_non_agent" in r.getMessage()]
+    assert len(said) == 1 and "robot" not in said[0]
+
+
+def test_fastapi_the_two_classes_log_nothing_and_an_agent_is_never_a_person(fast, hosted, caplog):
+    for known in ("human_session", "in_app_ai"):
+        assert fast(caller_consent(classify_non_agent=lambda r: known, resolve_data_owner_id=lambda r: "u1"), headers={}) == 200
+    assert "classify_non_agent" not in caplog.text
+    assert fast(caller_consent(classify_non_agent=lambda r: "external_agent"), headers={}) == 401
+
+
 def test_without_a_group_the_inline_verdict_costs_no_ledger_call(kit, hosted):
     assert kit.run([kit.gate(required_scope=SCOPE)])[0] == 200
     assert hosted.checks == []
@@ -916,7 +1004,9 @@ def test_fastapi_two_groups_on_an_inline_grant_each_decide(fast, hosted):
     assert (len(hosted.verifies), [c["scope_group"] for c in hosted.checks]) == (1, ["open", "closed"])
 
 
-def test_fastapi_a_consent_gate_leaves_another_verified_call_alone(fast, hosted):
+@pytest.mark.parametrize("row", [None, "", "row-{}"])
+def test_fastapi_a_consent_gate_leaves_another_verified_call_alone(fast, hosted, row):
+    hosted.row = row
     hosted.scopes = [SCOPE, "delete:x"]
     assert fast(
         require_scope("delete:x"), caller_consent(required_scope=SCOPE), require_scope("delete:x"), require_scope(SCOPE),
@@ -970,3 +1060,19 @@ def test_the_status_mapping():
     got = {s: outcome_for_status(s) for s in (200, 399, 400, 499, 500, 599, 600, None)}
     assert got == {200: "executed", 399: "executed", 400: "failed", 499: "failed",
                    500: "unknown", 599: "unknown", 600: None, None: None}
+
+
+@pytest.mark.parametrize("body", NO_VERDICT)
+def test_check_consent_gives_only_a_verdict(fast, hosted, body):
+    fast()  # loads the config
+    hosted.ledger = body
+    with pytest.raises(RuntimeError, match="no verdict"):
+        consent_mod.check_consent("u1", "in_app_ai")
+
+
+def test_fastapi_an_apps_own_consent_first_gate_serves_later_dependencies(fast, hosted):
+    def own(request: Request, credentials=Depends(auth_mod.security)):
+        get_agentadmit_user(credentials, request=request, scope_used=SCOPE, consent_first=True)
+
+    assert fast(own, require_scope(SCOPE), get_agentadmit_user) == 200
+    assert len(hosted.verifies) == 1

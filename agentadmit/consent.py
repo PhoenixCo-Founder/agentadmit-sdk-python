@@ -84,6 +84,8 @@ def check_consent(
             or f"Consent check failed: HTTP {resp.status_code}"
         )
     verdict = resp.json()
-    if not isinstance(verdict, dict):
+    # Only a stated True or False is a verdict (1.17.0); anything else is no
+    # answer, and the caller of this function fails closed on the error.
+    if not isinstance(verdict, dict) or not isinstance(verdict.get("granted"), bool):
         raise RuntimeError("AgentAdmit consent check returned no verdict")
     return verdict

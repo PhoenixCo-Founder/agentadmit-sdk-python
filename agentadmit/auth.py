@@ -841,16 +841,28 @@ def _serve_later_gates(cache: dict, cache_key: tuple, context: dict) -> None:
         cache.setdefault((token, None, False, attestation, None, None, None), context)
 
 
-def _share_granted_context(request, token: str, scope_used: Optional[str], context: dict) -> None:
+def _reader_context(request, cache_key: tuple, verified: dict) -> dict:
+    """The one context scope gates and readers get for a consent-first call.
+
+    One per verified call for the whole request, because FastAPI keeps what a
+    dependency returned: a later consent gate updates its verdict in place. The
+    verify answer itself stays as it came, for other consent gates.
+    """
+    readers = getattr(request.state, "_agentadmit_reader_ctx", None)
+    if not isinstance(readers, dict):
+        readers = request.state._agentadmit_reader_ctx = {}
+    return readers.setdefault(cache_key, dict(verified))
+
+
+def _share_granted_context(request, token: str, scope_used: Optional[str], verified: dict, consent: dict) -> None:
     """Later scope gates and readers of this verified call see the verdict that
     decided it: the one the last consent gate went by, the Ledger's included."""
     cache = getattr(getattr(request, "state", None), "_agentadmit_ctx_cache", None)
     if isinstance(cache, dict):
         key = (token, scope_used, True, _request_attestation(request), None, None, None)
-        for other, held in list(cache.items()):
-            if not other[2] and held.get("audit_row_id") == context.get("audit_row_id"):
-                del cache[other]  # the same verified call, with an earlier verdict
-        _serve_later_gates(cache, key, context)
+        reader = _reader_context(request, key, verified)
+        reader["consent"] = consent
+        _serve_later_gates(cache, key, reader)
 
 
 def _authenticate_agent(
@@ -1118,8 +1130,10 @@ def _authenticate_agent(
                 cache = {}
                 request.state._agentadmit_ctx_cache = cache
             cache[cache_key] = context
-            if not consent_first or (context.get("consent") or {}).get("granted") is True:
+            if not consent_first:
                 _serve_later_gates(cache, cache_key, context)
+            elif (context.get("consent") or {}).get("granted") is True:
+                _serve_later_gates(cache, cache_key, _reader_context(request, cache_key, context))
         except Exception:
             pass
 

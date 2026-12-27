@@ -47,7 +47,9 @@ class _OwnCaller:
     ``with app.app_context()``. Every request starts without a caller. For a
     view that calls its own app, the inner request's caller is on ``g`` only
     while the inner request runs, a streamed body included, and the outer
-    view's own is there the rest of the time.
+    view's own is there the rest of the time. A request made in an app context
+    alone leaves its caller on ``g`` to be read afterwards, and its body still
+    reads its own when another request came in between.
     """
 
     def __init__(self, wsgi_app):
@@ -55,35 +57,44 @@ class _OwnCaller:
 
     def __call__(self, environ, start_response):
         if not has_request_context():
-            if has_app_context():
-                _swap_caller(g, {})
-            return self._wsgi_app(environ, start_response)
-        body = _InnerBody(g._get_current_object())
+            if not has_app_context():
+                return self._wsgi_app(environ, start_response)
+            body = _OwnBody(g._get_current_object())
+            _swap_caller(body.holder, {})
+            chunks = self._wsgi_app(environ, start_response)
+            body.caller = _caller_on(body.holder)
+            return body.over(chunks)
+        body = _OwnBody(g._get_current_object())
         return body.run(lambda: body.over(self._wsgi_app(environ, start_response)))
+
+
+def _caller_on(holder) -> dict:
+    return {name: holder.get(name) for name in ("agent_ctx", "agentadmit_caller") if name in holder}
 
 
 def _swap_caller(holder, fields: dict) -> dict:
     """Put these caller fields on ``g`` and return the ones that were there."""
-    names = ("agent_ctx", "agentadmit_caller")
-    before = {name: holder.pop(name) for name in names if name in holder}
+    before = _caller_on(holder)
+    for name in before:
+        holder.pop(name)
     for name, value in fields.items():
         setattr(holder, name, value)
     return before
 
 
-class _InnerBody:
-    """The body of a request made inside a view, with that request's caller."""
+class _OwnBody:
+    """The body of one request, read with that request's caller on ``g``."""
 
     def __init__(self, holder):
-        self._holder = holder
-        self._caller = {}
+        self.holder = holder
+        self.caller = {}
 
     def run(self, step):
-        outer = _swap_caller(self._holder, self._caller)
+        outer = _swap_caller(self.holder, self.caller)
         try:
             return step()
         finally:
-            self._caller = _swap_caller(self._holder, outer)
+            self.caller = _swap_caller(self.holder, outer)
 
     def over(self, body):
         self._body = body

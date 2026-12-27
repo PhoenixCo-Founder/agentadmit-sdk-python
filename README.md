@@ -182,7 +182,7 @@ if consent["granted"] is not True:
 from agentadmit import check_consent
 
 verdict = check_consent(app_user_id="user_8842", caller_class="in_app_ai")
-if not verdict["granted"]:
+if verdict["granted"] is not True:
     ...  # do not run AI over this user's data
 ```
 
