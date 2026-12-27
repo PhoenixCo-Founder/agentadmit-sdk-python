@@ -342,27 +342,116 @@ def test_flask_the_view_reads_the_caller_without_a_second_verify(config_path, ho
         assert len(hosted.verifies) == 1
 
 
-def test_flask_a_request_made_inside_the_view_verifies_itself(config_path, hosted):
+def _identity():
+    ctx, caller = g.get("agent_ctx") or {}, g.get("agentadmit_caller") or {}
+    return ctx.get("audit_row_id"), caller.get("audit_row_id"), caller.get("caller_class")
+
+
+OUTER = ("row-1", "row-1", "external_agent")
+
+
+@pytest.mark.parametrize("inner", ["/scope", "/consent", "/person", "/refused", "/broken", "/open", "/outer"])
+def test_flask_a_request_made_inside_the_view_is_its_own_call(config_path, hosted, inner):
     kit = FlaskKit(config_path)
     app = Flask(__name__)
     kit.aa.init_app(app)
-    inner_status = []
+    seen = {}
+
+    def note():
+        seen["inner"] = _identity()
+        return "ok"
+
+    def broken():
+        note()
+        raise RuntimeError("after the gate")
 
     @app.post("/outer")
     @kit.gate(required_scope=SCOPE)
     def outer():
-        for where in ("/inner", "/outer-again"):
-            with app.test_client().post(where, headers=AGENT) as res:
-                inner_status.append(res.status_code)
-                res.get_data()
+        if "started" in seen:  # the same path, method and token, one level in
+            return note()
+        seen["started"] = True
+        headers = {} if inner in ("/person", "/open") else AGENT
+        with app.test_client().post(inner, headers=headers) as res:
+            seen["status"] = res.status_code
+            res.get_data()
+        seen["after"] = _identity()
         return "ok"
 
-    for where in ("/inner", "/outer-again"):
-        app.add_url_rule(where, where, kit.scope_gate(SCOPE, report_outcome=True)(lambda: "ok"), methods=["POST"])
+    gates = {
+        "/scope": kit.scope_gate(SCOPE, report_outcome=True)(note),
+        "/consent": kit.gate(required_scope=SCOPE)(note),
+        "/person": kit.gate()(note),
+        "/refused": kit.gate(required_scope="other:x")(note),
+        "/broken": kit.gate(required_scope=SCOPE)(broken),
+        "/open": kit.aa.require_scope_if_agent(SCOPE)(note),
+    }
+    for where, view in gates.items():
+        app.add_url_rule(where, where, view, methods=["POST"])
+
     assert app.test_client().post("/outer", headers=AGENT).status_code == 200
-    assert inner_status == [200, 200]
-    assert [v["endpoint"] for v in hosted.verifies] == ["/outer", "/inner", "/outer-again"]
-    assert hosted.outcomes == [("row-2", "executed", "2xx"), ("row-3", "executed", "2xx")]
+    assert seen["after"] == OUTER
+    agent, person = ("row-2", "row-2", "external_agent"), (None, None, "human_session")
+    expected = {
+        "/scope": (200, ("row-2", None, None), 2), "/consent": (200, agent, 2), "/person": (200, person, 1),
+        "/refused": (403, None, 2), "/broken": (500, agent, 2), "/open": (200, (None, None, None), 1),
+        "/outer": (200, agent, 2),
+    }[inner]
+    assert (seen["status"], seen.get("inner"), len(hosted.verifies)) == expected
+    assert hosted.outcomes == ([("row-2", "executed", "2xx")] if inner == "/scope" else [])
+
+
+def test_flask_an_inner_call_that_raises_through_leaves_the_outer_caller(config_path, hosted):
+    kit = FlaskKit(config_path)
+    app = Flask(__name__)
+    app.testing = True  # exceptions reach the caller of the inner request
+    kit.aa.init_app(app)
+    seen = {}
+
+    @app.post("/inner")
+    @kit.gate(required_scope=SCOPE)
+    def inner():
+        raise RuntimeError("inner")
+
+    @app.post("/outer")
+    @kit.gate(required_scope=SCOPE)
+    def outer():
+        with pytest.raises(RuntimeError):
+            app.test_client().post("/inner", headers=AGENT)
+        seen["after"] = _identity()
+        return "ok"
+
+    assert app.test_client().post("/outer", headers=AGENT).status_code == 200
+    assert seen["after"] == OUTER
+
+
+def test_flask_an_ungated_view_is_not_given_an_inner_caller(config_path, hosted):
+    kit = FlaskKit(config_path)
+    app = Flask(__name__)
+    kit.aa.init_app(app)
+    seen = []
+    app.add_url_rule("/inner", "inner", kit.gate(required_scope=SCOPE)(lambda: "ok"), methods=["POST"])
+
+    @app.post("/outer")
+    def outer():
+        with app.test_client().post("/inner", headers=AGENT) as res:
+            seen.append(res.status_code)
+        seen.append(_identity())
+        return "ok"
+
+    app.test_client().post("/outer")
+    assert seen == [200, (None, None, None)]
+
+
+def test_flask_after_request_still_reads_the_caller(config_path, hosted):
+    kit = FlaskKit(config_path)
+    seen = []
+
+    def setup(app):
+        app.after_request(lambda res: (seen.append(_identity()), res)[1])
+
+    kit.run([kit.gate(required_scope=SCOPE)], setup=setup)
+    assert seen == [OUTER]
 
 
 def test_a_record_answers_only_the_call_it_was_made_for():
@@ -681,6 +770,80 @@ def test_fastapi_each_consent_group_gets_its_own_answer(fast, hosted):
     ) == 403
     assert [c["scope_group"] for c in hosted.checks] == ["open", "closed"]
     assert len(hosted.verifies) == 1
+
+
+GROUP_CASES = [
+    # inline verdict, the group's own answer -> status, groups asked
+    (True, {"granted": True, "source": "setting"}, 200, ["g"]),
+    (True, {"granted": False, "source": "setting"}, 403, ["g"]),
+    (True, {"granted": "true"}, 403, ["g"]),
+    (False, {"granted": True, "source": "setting"}, 403, []),
+    (None, {"granted": True, "source": "setting"}, 200, ["g"]),
+    (None, {"granted": False, "source": "setting"}, 403, ["g"]),
+]
+
+
+def _set_inline(hosted, inline):
+    hosted.consent = None if inline is None else {"granted": inline, "source": "setting"}
+
+
+@pytest.mark.parametrize("inline,group,status,asked", GROUP_CASES)
+def test_a_named_group_is_asked_for(kit, hosted, inline, group, status, asked):
+    _set_inline(hosted, inline)
+    hosted.ledger_for = {"g": group}
+    assert kit.run([kit.gate(required_scope=SCOPE, scope_group="g")])[0] == status
+    assert [c["scope_group"] for c in hosted.checks] == asked
+    assert all((c["app_user_id"], c["caller_class"]) == ("u1", "external_agent") for c in hosted.checks)
+    if status == 200:
+        assert kit.seen["consent"] == group
+
+
+@pytest.mark.parametrize("inline,group,status,asked", GROUP_CASES)
+def test_fastapi_a_named_group_is_asked_for(fast, hosted, inline, group, status, asked):
+    _set_inline(hosted, inline)
+    hosted.ledger_for = {"g": group}
+    assert fast(caller_consent(required_scope=SCOPE, scope_group="g")) == status
+    assert [c["scope_group"] for c in hosted.checks] == asked
+    assert all((c["app_user_id"], c["caller_class"]) == ("u1", "external_agent") for c in hosted.checks)
+
+
+def test_a_group_nobody_can_answer_for_is_refused(kit, hosted):
+    hosted.ledger = RuntimeError("down")
+    assert kit.run([kit.gate(required_scope=SCOPE, scope_group="g")])[0] == 503
+
+
+def test_fastapi_a_group_nobody_can_answer_for_is_refused(fast, hosted):
+    hosted.ledger = RuntimeError("down")
+    assert fast(caller_consent(required_scope=SCOPE, scope_group="g")) == 503
+
+
+def test_without_a_group_the_inline_verdict_costs_no_ledger_call(kit, hosted):
+    assert kit.run([kit.gate(required_scope=SCOPE)])[0] == 200
+    assert hosted.checks == []
+
+
+def test_fastapi_two_groups_on_an_inline_grant_each_decide(fast, hosted):
+    hosted.ledger_for = {"open": {"granted": True}, "closed": {"granted": False}}
+    gates = [caller_consent(required_scope=SCOPE, scope_group=n) for n in ("open", "closed")]
+    assert fast(*gates) == 403
+    assert (len(hosted.verifies), [c["scope_group"] for c in hosted.checks]) == (1, ["open", "closed"])
+
+
+def test_fastapi_a_group_grant_is_not_the_class_wide_answer(fast, hosted):
+    hosted.consent = None
+    hosted.ledger = {"granted": False, "source": "setting"}  # class-wide
+    hosted.ledger_for = {"open": {"granted": True}}
+    assert fast(caller_consent(required_scope=SCOPE, scope_group="open"), caller_consent(required_scope=SCOPE)) == 403
+    assert [c.get("scope_group") for c in hosted.checks] == ["open", None]
+
+
+def test_fastapi_the_owner_is_the_hosted_one_whatever_the_user_record_holds(fast, hosted, monkeypatch):
+    store = MemoryStorage()
+    monkeypatch.setattr(store, "get_user", lambda *a, **k: {"_id": 7, "name": "A"})
+    monkeypatch.setattr(mw_mod, "create_storage", lambda _c: store)
+    monkeypatch.setattr(auth_mod, "_storage", store)
+    assert fast(caller_consent(required_scope=SCOPE, scope_group="g")) == 200
+    assert hosted.checks[0]["app_user_id"] == "u1"
 
 
 def test_fastapi_says_so_when_no_middleware_can_report(fast, hosted, caplog):

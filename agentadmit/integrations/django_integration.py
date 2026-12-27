@@ -490,7 +490,9 @@ def caller_consent(
         classify_non_agent: ``(request) -> "in_app_ai" | "human_session"``,
             derived from the credential, never from a value the caller can set.
             Any other answer is refused with 500.
-        scope_group: Optional finer consent group for the Consent Ledger.
+        scope_group: Optional finer consent group. A permitted agent call
+            then also asks the Consent Ledger for this group (one more hosted
+            call, counted like any consent check).
         gate_human: Also hold a person's call to a stored switch.
         report_outcome: Report the response status of a permitted agent call
             after the response. Off by default; meant for views that change

@@ -43,7 +43,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from agentadmit.config import get_config
 from agentadmit.auth import _mark_outcome_report, _share_granted_context, get_agentadmit_user, security
-from agentadmit.consent import check_consent
+from agentadmit.consent import agent_consent_verdict, check_consent
 
 NON_AGENT_CLASSES = ("human_session", "in_app_ai")
 
@@ -90,7 +90,9 @@ def caller_consent(
             of the credential (for example an internal service token), never a
             value the caller can set. Defaults to "human_session".
         required_scope: For the external_agent path, require this scope.
-        scope_group: Optional finer-than-class consent group for the ledger.
+        scope_group: Optional finer-than-class consent group. A permitted
+            agent call then also asks the Consent Ledger for this group (one
+            more hosted call, counted like any consent check).
         gate_human: Also gate the human_session class against a stored switch.
         report_outcome: Report the response status of a permitted external
             agent call to AgentAdmit after the response (1.17.0, off by
@@ -132,27 +134,17 @@ def caller_consent(
             # Consent first (Patent FIG. 3: the class consent decision precedes
             # scope evaluation). Checking scope first leaked granted-scope state
             # and step-up guidance to callers whose class the owner had denied.
-            # The hosted service omits the verdict when its consent read fails
-            # (designed degraded mode), so an absent or malformed verdict is
-            # resolved through the Consent Ledger — never treated as a grant.
-            consent = agent_ctx.get("consent")
-            if not (isinstance(consent, dict) and isinstance(consent.get("granted"), bool)):
-                owner = (agent_ctx.get("user") or {}).get("user_id")
-                if not owner or not isinstance(owner, str):
-                    raise HTTPException(
-                        status_code=503,
-                        detail={
-                            "error": "consent_unavailable",
-                            "error_description": "introspection carried no consent verdict and no resolvable data owner",
-                        },
-                    )
-                try:
-                    consent = check_consent(owner, "external_agent", scope_group)
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=503,
-                        detail={"error": "consent_unavailable", "error_description": str(exc)},
-                    )
+            # An absent verdict, and a named scope group, are resolved through
+            # the Consent Ledger — see agent_consent_verdict.
+            try:
+                consent = agent_consent_verdict(
+                    agent_ctx.get("consent"), agent_ctx.get("app_user_id"), scope_group,
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"error": "consent_unavailable", "error_description": str(exc)},
+                )
             if consent.get("granted") is not True:
                 raise HTTPException(
                     status_code=403,

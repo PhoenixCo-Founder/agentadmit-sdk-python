@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 from agentadmit.auth import _report_outcome_from_status
 from agentadmit.config import using_config
-from agentadmit.consent import check_consent
+from agentadmit.consent import agent_consent_verdict, check_consent
 
 
 class Refusal(Exception):
@@ -51,19 +51,14 @@ def parse_bearer(header) -> Optional[str]:
 def settle_external_agent(config, ctx: dict, required_scope: Optional[str], scope_group: Optional[str]) -> dict:
     """Consent, then scope, for a verified agent call. Returns the caller context.
 
-    The hosted verdict decides. An absent or malformed one is resolved through
-    the Consent Ledger and is never a grant by itself.
+    An absent verdict, and a named scope group, are resolved through the
+    Consent Ledger (``agent_consent_verdict``).
     """
-    consent = ctx.get("consent")
-    if not (isinstance(consent, dict) and isinstance(consent.get("granted"), bool)):
-        owner = ctx.get("app_user_id")
-        if not owner or not isinstance(owner, str):
-            raise _unavailable("introspection carried no consent verdict and no resolvable data owner")
-        try:
-            with using_config(config):
-                consent = check_consent(owner, "external_agent", scope_group)
-        except Exception as exc:
-            raise _unavailable(str(exc))
+    try:
+        with using_config(config):
+            consent = agent_consent_verdict(ctx.get("consent"), ctx.get("app_user_id"), scope_group)
+    except Exception as exc:
+        raise _unavailable(str(exc))
     if consent.get("granted") is not True:
         raise Refusal(403, {
             "error": "consent_not_granted",

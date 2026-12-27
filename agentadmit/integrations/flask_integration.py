@@ -25,7 +25,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import httpx
-from flask import Blueprint, Flask, g, jsonify, request
+from flask import Blueprint, Flask, g, has_request_context, jsonify, request
 
 from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
 from agentadmit.config import load_config, get_config, get_scope_metadata, get_duration_options, get_tier_limits
@@ -37,6 +37,33 @@ from agentadmit.exceptions import ConfigurationError, IntrospectionUnavailableEr
 logger = logging.getLogger(__name__)
 
 AGENTADMIT_VERSION = "0.1"
+
+
+class _OwnCaller:
+    """Keeps one request's caller out of another's.
+
+    A view that calls its own app shares ``g`` with that inner request. The
+    inner one starts without the outer caller, and the outer view finds its
+    own again when the inner one is over, however it ended.
+    """
+
+    _FIELDS = ("agent_ctx", "agentadmit_caller")
+
+    def __init__(self, wsgi_app):
+        self._wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        if not has_request_context():
+            return self._wsgi_app(environ, start_response)
+        outer_g = g._get_current_object()
+        outer = {name: outer_g.pop(name) for name in self._FIELDS if name in outer_g}
+        try:
+            return self._wsgi_app(environ, start_response)
+        finally:
+            for name in self._FIELDS:
+                outer_g.pop(name, None)
+                if name in outer:
+                    setattr(outer_g, name, outer[name])
 
 
 class AgentAdmitFlask:
@@ -90,7 +117,7 @@ class AgentAdmitFlask:
         """Register the AgentAdmit blueprint with the Flask app."""
         bp = self._create_blueprint()
         app.register_blueprint(bp)
-        app.wsgi_app = OutcomeWSGI(app.wsgi_app)
+        app.wsgi_app = _OwnCaller(OutcomeWSGI(app.wsgi_app))
         logger.info("AgentAdmit Flask integration registered: %d scopes", len(self.config.scopes))
 
     def _get_bearer_token(self) -> Optional[str]:
@@ -333,7 +360,9 @@ class AgentAdmitFlask:
             classify_non_agent: ``(request) -> "in_app_ai" | "human_session"``,
                 derived from the credential, never from a value the caller can
                 set. Any other answer is refused with 500.
-            scope_group: Optional finer consent group for the Consent Ledger.
+            scope_group: Optional finer consent group. A permitted agent call
+                then also asks the Consent Ledger for this group (one more hosted
+                call, counted like any consent check).
             gate_human: Also hold a person's call to a stored switch.
             report_outcome: Report the response status of a permitted agent
                 call after the response. Off by default; meant for routes that

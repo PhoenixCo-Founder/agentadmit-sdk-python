@@ -1032,7 +1032,9 @@ def _authenticate_agent(
     user = storage.get_user(user_id, config.user_lookup_field) if storage else None
     connection = {"connection_id": connection_id, "scopes": scopes, "agent_label": introspection_data.get("agent_label", "Unknown Agent")}
 
-    context = {"user": user or {"user_id": user_id}, "connection": connection, "scopes": scopes}
+    # ``app_user_id`` (1.17.0): the identifier the hosted service knows the data
+    # owner by, whatever the app's own user record looks like.
+    context = {"user": user or {"user_id": user_id}, "app_user_id": user_id, "connection": connection, "scopes": scopes}
 
     # Consent Ledger verdict rides along when the platform returns it (additive).
     consent = introspection_data.get("consent")
