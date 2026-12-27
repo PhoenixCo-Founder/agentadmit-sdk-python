@@ -576,6 +576,12 @@ def test_a_failed_report_leaves_the_answer_and_is_logged(kit, hosted, caplog):
     assert "outcome report failed" in caplog.text
 
 
+def test_a_redirect_is_no_receipt_for_a_report(kit, hosted, caplog):
+    hosted.outcome_status = 302
+    assert kit.run([kit.gate(required_scope=SCOPE, report_outcome=True)])[0] == 200
+    assert "302" in caplog.text or "refused" in caplog.text
+
+
 def test_a_raised_not_found_is_reported_by_the_status_sent(kit, hosted):
     if getattr(kit, "middleware", True) is False:
         pytest.skip("without the middleware only a returned response is seen")

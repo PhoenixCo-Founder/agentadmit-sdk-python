@@ -437,7 +437,7 @@ def report_outcome(audit_row_id: str, outcome: str, status_class: Optional[str] 
         json={"outcome": outcome, "status_class": status_class},
         timeout=10,
     )
-    if resp.status_code >= 400:
+    if not 200 <= resp.status_code < 300:
         try:
             data = resp.json()
         except Exception:
