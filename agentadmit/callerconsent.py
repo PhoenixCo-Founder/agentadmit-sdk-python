@@ -95,7 +95,11 @@ def caller_consent(
         required_scope: For the external_agent path, require this scope.
         scope_group: Optional finer-than-class consent group. A permitted
             agent call then also asks the Consent Ledger for this group (one
-            more hosted call, counted like any consent check).
+            more hosted call, counted like any consent check). On a
+            confirm-each-time route, give the group to this gate and the scope
+            to a scope gate behind it: the group is asked for after the verify
+            call, which names the owner, so with both here a confirmation can
+            be asked for, or spent, on a call the group refuses.
         gate_human: Also gate the human_session class against a stored switch.
         report_outcome: Report the response status of a permitted external
             agent call to AgentAdmit after the response (1.17.0, off by

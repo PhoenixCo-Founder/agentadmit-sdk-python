@@ -409,7 +409,10 @@ class AgentAdmitFlask:
                 set. Any other answer is refused with 500.
             scope_group: Optional finer consent group. A permitted agent call
                 then also asks the Consent Ledger for this group (one more hosted
-                call, counted like any consent check).
+                call, counted like any consent check). On a confirm-each-time
+                route, give the group to this gate and the scope to a scope gate
+                behind it: the group is asked for after the verify call, so with
+                both here a confirmation can be spent on a call the group refuses.
             gate_human: Also hold a person's call to a stored switch.
             report_outcome: Report the response status of a permitted agent
                 call after the response. Off by default; meant for routes that
