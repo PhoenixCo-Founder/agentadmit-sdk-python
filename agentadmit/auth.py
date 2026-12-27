@@ -842,10 +842,14 @@ def _serve_later_gates(cache: dict, cache_key: tuple, context: dict) -> None:
 
 
 def _share_granted_context(request, token: str, scope_used: Optional[str], context: dict) -> None:
-    """The consent gate settled this call itself, through the Consent Ledger."""
+    """Later scope gates and readers of this verified call see the verdict that
+    decided it: the one the last consent gate went by, the Ledger's included."""
     cache = getattr(getattr(request, "state", None), "_agentadmit_ctx_cache", None)
     if isinstance(cache, dict):
         key = (token, scope_used, True, _request_attestation(request), None, None, None)
+        for other, held in list(cache.items()):
+            if not other[2] and held.get("audit_row_id") == context.get("audit_row_id"):
+                del cache[other]  # the same verified call, with an earlier verdict
         _serve_later_gates(cache, key, context)
 
 

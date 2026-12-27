@@ -27,7 +27,8 @@ from django.views import View
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from flask import Flask, Response, abort, g, send_file
+from flask import Flask, Response, abort, g, send_file, stream_with_context
+from werkzeug.test import EnvironBuilder
 
 import agentadmit.auth as auth_mod
 import agentadmit.consent as consent_mod
@@ -443,6 +444,62 @@ def test_flask_an_ungated_view_is_not_given_an_inner_caller(config_path, hosted)
     assert seen == [200, (None, None, None)]
 
 
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("agent", [True, False])
+def test_flask_an_inner_stream_reads_its_own_caller(config_path, hosted, agent, early):
+    kit = FlaskKit(config_path)
+    app = Flask(__name__)
+    kit.aa.init_app(app)
+    seen = []
+
+    @app.post("/inner")
+    @kit.gate(required_scope=SCOPE)
+    def inner():
+        def rows():
+            try:
+                for _ in range(2):
+                    seen.append(("inner", _identity()))
+                    yield "a"
+            finally:
+                seen.append(("inner end", _identity()))
+        return Response(stream_with_context(rows()))
+
+    @app.post("/outer")
+    @kit.gate(required_scope=SCOPE)
+    def outer():
+        environ = EnvironBuilder(path="/inner", method="POST", headers=AGENT if agent else {}).get_environ()
+        body = app.wsgi_app(environ, lambda *a: None)
+        chunks = iter(body)
+        next(chunks)
+        seen.append(("outer", _identity()))
+        if not early:
+            assert list(chunks) == [b"a"]
+        body.close()
+        seen.append(("outer", _identity()))
+        return "ok"
+
+    assert app.test_client().post("/outer", headers=AGENT).status_code == 200
+    own = ("row-2", "row-2", "external_agent") if agent else (None, None, "human_session")
+    assert {i for who, i in seen if who.startswith("inner")} == {own}
+    assert {i for who, i in seen if who == "outer"} == {OUTER}
+    assert [who for who, _ in seen].count("inner") == (1 if early else 2)
+    assert "inner end" in [who for who, _ in seen]
+
+
+def test_flask_requests_in_one_app_context_do_not_inherit_a_caller(config_path, hosted):
+    kit = FlaskKit(config_path)
+    app = Flask(__name__)
+    kit.aa.init_app(app)
+    seen = []
+    view = kit.aa.require_scope_if_agent(SCOPE)(lambda: (seen.append(_identity()), "ok")[1])
+    app.add_url_rule("/x", "x", view, methods=["POST"])
+    with app.app_context():
+        app.test_client().post("/x", headers=AGENT)
+        assert g.agent_ctx["audit_row_id"] == "row-1"  # still there to read after the request
+        app.test_client().post("/x")
+    assert seen == [("row-1", None, None), (None, None, None)]
+
+
 def test_flask_after_request_still_reads_the_caller(config_path, hosted):
     kit = FlaskKit(config_path)
     seen = []
@@ -817,6 +874,36 @@ def test_fastapi_a_group_nobody_can_answer_for_is_refused(fast, hosted):
     assert fast(caller_consent(required_scope=SCOPE, scope_group="g")) == 503
 
 
+@pytest.mark.parametrize("body", [None, [], "yes", True])
+def test_an_answer_that_is_no_verdict_is_unavailable(kit, hosted, body):
+    hosted.ledger_for = {"g": body}
+    status, sent = kit.run([kit.gate(required_scope=SCOPE, scope_group="g")])[:2]
+    assert (status, json.loads(sent)["error"]) == (503, "consent_unavailable")
+
+
+@pytest.mark.parametrize("body", [None, [], "yes", True])
+def test_fastapi_an_answer_that_is_no_verdict_is_unavailable(fast, hosted, body):
+    hosted.ledger_for = {"g": body}
+    assert fast(caller_consent(required_scope=SCOPE, scope_group="g")) == 503
+
+
+@pytest.mark.parametrize("inline", [True, None])
+def test_fastapi_later_readers_see_the_verdict_that_decided(fast, hosted, inline):
+    _set_inline(hosted, inline)
+    hosted.ledger_for = {"a": {"granted": True, "source": "a"}, "b": {"granted": True, "source": "b"}}
+    seen = []
+
+    def read(ctx=Depends(get_agentadmit_user)):
+        seen.append(ctx["consent"]["source"])
+
+    def read_scoped(ctx=Depends(require_scope(SCOPE))):
+        seen.append(ctx["consent"]["source"])
+
+    gates = [caller_consent(required_scope=SCOPE, scope_group=n) for n in ("a", "b")]
+    assert fast(*gates, read, read_scoped) == 200
+    assert (seen, len(hosted.verifies)) == (["b", "b"], 1)
+
+
 def test_without_a_group_the_inline_verdict_costs_no_ledger_call(kit, hosted):
     assert kit.run([kit.gate(required_scope=SCOPE)])[0] == 200
     assert hosted.checks == []
@@ -827,6 +914,14 @@ def test_fastapi_two_groups_on_an_inline_grant_each_decide(fast, hosted):
     gates = [caller_consent(required_scope=SCOPE, scope_group=n) for n in ("open", "closed")]
     assert fast(*gates) == 403
     assert (len(hosted.verifies), [c["scope_group"] for c in hosted.checks]) == (1, ["open", "closed"])
+
+
+def test_fastapi_a_consent_gate_leaves_another_verified_call_alone(fast, hosted):
+    hosted.scopes = [SCOPE, "delete:x"]
+    assert fast(
+        require_scope("delete:x"), caller_consent(required_scope=SCOPE), require_scope("delete:x"), require_scope(SCOPE),
+    ) == 200
+    assert [v["scope_used"] for v in hosted.verifies] == ["delete:x", SCOPE]
 
 
 def test_fastapi_a_group_grant_is_not_the_class_wide_answer(fast, hosted):

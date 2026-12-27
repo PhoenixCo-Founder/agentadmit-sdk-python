@@ -83,4 +83,7 @@ def check_consent(
             or data.get("error")
             or f"Consent check failed: HTTP {resp.status_code}"
         )
-    return resp.json()
+    verdict = resp.json()
+    if not isinstance(verdict, dict):
+        raise RuntimeError("AgentAdmit consent check returned no verdict")
+    return verdict

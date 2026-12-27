@@ -171,7 +171,7 @@ AgentAdmit can host per-user consent switches for three independent caller class
 ```python
 consent = auth_ctx.get("consent")
 if not (isinstance(consent, dict) and isinstance(consent.get("granted"), bool)):
-    consent = check_consent(auth_ctx["user"]["user_id"], "external_agent")  # fail closed on error
+    consent = check_consent(auth_ctx["app_user_id"], "external_agent")  # fail closed on error
 if consent["granted"] is not True:
     raise HTTPException(403, "The data owner has not enabled external agent access.")
 ```
