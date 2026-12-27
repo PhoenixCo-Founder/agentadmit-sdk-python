@@ -851,7 +851,15 @@ def _reader_context(request, cache_key: tuple, verified: dict) -> dict:
     readers = getattr(request.state, "_agentadmit_reader_ctx", None)
     if not isinstance(readers, dict):
         readers = request.state._agentadmit_reader_ctx = {}
-    return readers.setdefault(cache_key, dict(verified))
+    return readers.setdefault(cache_key, [dict(verified)])[0]
+
+
+def _follow_reader(request, reader: dict, view: dict) -> dict:
+    """Keep a context built from a reader's at the reader's verdict."""
+    for held in (getattr(getattr(request, "state", None), "_agentadmit_reader_ctx", None) or {}).values():
+        if held[0] is reader:
+            held.append(view)
+    return view
 
 
 def _share_granted_context(request, token: str, scope_used: Optional[str], verified: dict, consent: dict) -> None:
@@ -861,7 +869,8 @@ def _share_granted_context(request, token: str, scope_used: Optional[str], verif
     if isinstance(cache, dict):
         key = (token, scope_used, True, _request_attestation(request), None, None, None)
         reader = _reader_context(request, key, verified)
-        reader["consent"] = consent
+        for held in request.state._agentadmit_reader_ctx[key]:
+            held["consent"] = consent
         _serve_later_gates(cache, key, reader)
 
 
@@ -1429,7 +1438,7 @@ def get_current_user_or_agent(
     if token.startswith(config.token_prefix_access):
         # AgentAdmit path (endpoint/method telemetry; no single scope known here)
         agent_ctx = _authenticate_agent(credentials, request=request)
-        return {"auth_type": "agent", **agent_ctx}
+        return _follow_reader(request, agent_ctx, {"auth_type": "agent", **agent_ctx})
     else:
         # Regular user path — delegate to app's verifier
         if _verify_user_token is None:

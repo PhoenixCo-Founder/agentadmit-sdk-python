@@ -43,7 +43,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
 from agentadmit.config import get_config
-from agentadmit.auth import _mark_outcome_report, _share_granted_context, get_agentadmit_user, security
+from agentadmit.auth import _close_if_coroutine, _mark_outcome_report, _share_granted_context, get_agentadmit_user, security
 from agentadmit.consent import CALLER_CLASSES, agent_consent_verdict, check_consent
 
 logger = logging.getLogger(__name__)
@@ -123,6 +123,7 @@ def caller_consent(
     ) -> dict:
         nonlocal unknown_class_logged
         caller_class = classify_caller(credentials, classify_non_agent, request)
+        _close_if_coroutine(caller_class)
         if caller_class not in CALLER_CLASSES and not unknown_class_logged:
             unknown_class_logged = True
             # The value itself is not logged: it may come from a credential.

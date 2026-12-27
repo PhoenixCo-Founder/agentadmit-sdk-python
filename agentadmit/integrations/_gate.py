@@ -12,7 +12,7 @@ consent path, never read another class's preference, fail closed.
 
 from typing import Callable, Optional
 
-from agentadmit.auth import _report_outcome_from_status
+from agentadmit.auth import _close_if_coroutine, _report_outcome_from_status
 from agentadmit.config import using_config
 from agentadmit.consent import agent_consent_verdict, check_consent
 
@@ -87,6 +87,7 @@ def settle_non_agent(
     caller_class = classify_non_agent(request) if classify_non_agent else "human_session"
     if caller_class not in ("human_session", "in_app_ai"):
         # A misspelled class must not fall through to the human path.
+        _close_if_coroutine(caller_class)
         raise _misconfigured("classify_non_agent must return 'in_app_ai' or 'human_session'")
     auth_type = "in_app_ai" if caller_class == "in_app_ai" else "user"
     if caller_class == "human_session" and not gate_human:

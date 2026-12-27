@@ -35,7 +35,7 @@ import agentadmit.auth as auth_mod
 import agentadmit.consent as consent_mod
 import agentadmit.middleware as mw_mod
 from agentadmit import AgentAdmitMiddleware, caller_consent, require_scope
-from agentadmit.auth import get_agentadmit_user, outcome_for_status, require_presence
+from agentadmit.auth import get_agentadmit_user, get_current_user_or_agent, outcome_for_status, require_presence
 from agentadmit.config import load_config
 from agentadmit.integrations import _gate, django_integration as di, flask_integration as fi
 from agentadmit.storage import MemoryStorage
@@ -275,6 +275,11 @@ def test_in_app_ai_and_gated_person_ask_their_own_path(kit, hosted, ledger, expe
     assert status == expected
     assert hosted.checks == [{"app_user_id": "u9", "caller_class": caller_class}]
     assert hosted.verifies == [] and hosted.outcomes == []
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning", "error::RuntimeWarning")
+def test_an_async_classifier_is_refused(kit, hosted):
+    assert kit.run([kit.gate(classify_non_agent=_async_class)], headers={})[0] == 500
 
 
 def test_a_misspelled_class_is_refused(kit, hosted):
@@ -950,12 +955,15 @@ def test_fastapi_a_reader_kept_from_before_sees_the_last_verdict(fast, hosted):
     hosted.ledger_for = {"a": {"granted": True, "source": "a"}, "b": {"granted": True, "source": "b"}}
     seen = []
 
-    def read(ctx=Depends(get_agentadmit_user), scoped=Depends(require_scope(SCOPE))):
-        seen.extend([ctx["consent"]["source"], scoped["consent"]["source"], ctx["audit_row_id"]])
+    def read(
+        ctx=Depends(get_agentadmit_user), scoped=Depends(require_scope(SCOPE)), dual=Depends(get_current_user_or_agent),
+    ):
+        seen.extend([c["consent"]["source"] for c in (ctx, scoped, dual)])
+        seen.extend([ctx["audit_row_id"], dual["auth_type"], "auth_type" in ctx])
 
     first, second = (caller_consent(required_scope=SCOPE, scope_group=n) for n in ("a", "b"))
-    assert fast(first, require_presence(), require_scope(SCOPE), second, read) == 200
-    assert (seen, len(hosted.verifies)) == (["b", "b", "row-1"], 1)
+    assert fast(first, require_presence(), get_current_user_or_agent, require_scope(SCOPE), second, read) == 200
+    assert (seen, len(hosted.verifies)) == (["b", "b", "b", "row-1", "agent", False], 1)
 
 
 @pytest.mark.parametrize("person", ["in_app_ai", "human_session"])
@@ -970,7 +978,7 @@ async def _async_class(_request):
     return "in_app_ai"
 
 
-@pytest.mark.filterwarnings("ignore:coroutine")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning", "error::RuntimeWarning")
 @pytest.mark.parametrize("classify", [lambda r: "robot", lambda r: None, _async_class])
 def test_fastapi_an_unknown_class_is_a_person_and_logged_once(fast, hosted, caplog, classify):
     gate = caller_consent(classify_non_agent=classify)
@@ -1076,3 +1084,18 @@ def test_fastapi_an_apps_own_consent_first_gate_serves_later_dependencies(fast, 
 
     assert fast(own, require_scope(SCOPE), get_agentadmit_user) == 200
     assert len(hosted.verifies) == 1
+
+
+def test_fastapi_a_reader_of_another_call_keeps_its_own_verdict(fast, hosted):
+    hosted.scopes = [SCOPE, "delete:x"]
+    hosted.ledger_for = {"g": {"granted": True, "source": "g"}}
+    seen = []
+
+    def read(dual=Depends(get_current_user_or_agent)):
+        seen.append((dual["audit_row_id"], dual["consent"]["source"]))
+
+    assert fast(
+        require_scope("delete:x"), caller_consent(required_scope=SCOPE), get_current_user_or_agent,
+        caller_consent(required_scope=SCOPE, scope_group="g"), read,
+    ) == 200
+    assert seen == [("row-1", "setting")]
