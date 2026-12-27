@@ -271,6 +271,15 @@ def test_report_outcome_posts_exact_status_class(monkeypatch):
     assert result["outcome_row_id"] == "22222222-2222-4222-8222-222222222222"
 
 
+@pytest.mark.parametrize("body", [[], "no", None, 7])
+def test_a_refused_outcome_report_raises_its_own_error_whatever_the_body(monkeypatch, body):
+    monkeypatch.setattr(auth_mod, "get_config", lambda: _fake_config())
+    monkeypatch.setattr(auth_mod.httpx, "post", lambda url, **_: httpx.Response(
+        409, json=body, request=httpx.Request("POST", url)))
+    with pytest.raises(auth_mod.AgentAdmitErrorForOutcome, match="HTTP 409"):
+        report_outcome("11111111-1111-4111-8111-111111111111", "executed", "2xx")
+
+
 def test_fastapi_outcome_reporting_uses_final_response_status(monkeypatch):
     from starlette.responses import JSONResponse
     from agentadmit import middleware as middleware_mod

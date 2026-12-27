@@ -442,6 +442,8 @@ def report_outcome(audit_row_id: str, outcome: str, status_class: Optional[str] 
             data = resp.json()
         except Exception:
             data = {}
+        if not isinstance(data, dict):
+            data = {}
         raise AgentAdmitErrorForOutcome(data.get("error_description") or data.get("error") or f"Outcome report failed with HTTP {resp.status_code}")
     return resp.json()
 
