@@ -463,7 +463,17 @@ def report_outcome(audit_row_id: str, outcome: str, status_class: Optional[str] 
         if not isinstance(data, dict):
             data = {}
         raise AgentAdmitErrorForOutcome(data.get("error_description") or data.get("error") or f"Outcome report failed with HTTP {resp.status_code}")
-    return resp.json()
+    try:
+        receipt = resp.json()
+    except Exception:
+        receipt = None
+    row = receipt.get("outcome_row_id") if isinstance(receipt, dict) else None
+    # The hosted service names the row it stored and repeats the outcome.
+    if not isinstance(row, str) or not row or receipt.get("outcome") != outcome:
+        raise AgentAdmitErrorForOutcome(
+            f"Outcome report answered HTTP {resp.status_code} with an unreadable receipt; it may have been stored"
+        )
+    return receipt
 
 
 class AgentAdmitErrorForOutcome(Exception):

@@ -75,7 +75,7 @@ class Hosted:
             return httpx.Response(200, json=body, request=req)
         assert url.endswith("/outcome"), url
         self.outcomes.append((url.split("/")[-2], json["outcome"], json["status_class"]))
-        return httpx.Response(self.outcome_status, json={"error": "refused"}, request=req)
+        return httpx.Response(self.outcome_status, json={"outcome_row_id": "o1", "outcome": json["outcome"], "error": "refused"}, request=req)
 
     def call(self, method, route, json=None, **_):
         self.checks.append(json)

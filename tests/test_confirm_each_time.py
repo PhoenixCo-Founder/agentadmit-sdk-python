@@ -280,6 +280,24 @@ def test_a_refused_outcome_report_raises_its_own_error_whatever_the_body(monkeyp
         report_outcome("11111111-1111-4111-8111-111111111111", "executed", "2xx")
 
 
+@pytest.mark.parametrize("body", [
+    "", "<html>", '{"outcome_row_id":"o', "null", "[]", '"x"', "{}", '{"error":"not stored"}', '{"outcome_row_id":"o1"}',
+    '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome":"executed"}', '{"outcome_row_id":"o1","outcome":"failed"}',
+])
+def test_an_answer_that_is_no_receipt_is_a_failed_report(monkeypatch, body):
+    from agentadmit import auth as auth_mod
+    sent = []
+
+    def fake_post(url, **_):
+        sent.append(url)
+        return httpx.Response(201, content=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(auth_mod.httpx, "post", fake_post)
+    with pytest.raises(auth_mod.AgentAdmitErrorForOutcome, match="HTTP 201 .*may have been stored"):
+        auth_mod.report_outcome("row-1", "executed", "2xx")
+    assert len(sent) == 1
+
+
 def test_fastapi_outcome_reporting_uses_final_response_status(monkeypatch):
     from starlette.responses import JSONResponse
     from agentadmit import middleware as middleware_mod
