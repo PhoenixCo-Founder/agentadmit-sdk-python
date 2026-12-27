@@ -249,9 +249,9 @@ class ActionFieldsRejectedError(AgentAdmitError, _HTTPException):
     """
 
     def __init__(self, invalid_fields: list, description: Optional[str] = None):
+        # Fixed words and the field names only: this text is the answer to the
+        # agent. The hosted description stays on ``description`` for the app.
         message = "The authorization service refused action field(s) " + ", ".join(invalid_fields)
-        if description:
-            message += f": {description}"
         AgentAdmitError.__init__(self, message)
         _HTTPException.__init__(
             self,

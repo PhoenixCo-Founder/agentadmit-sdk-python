@@ -134,7 +134,9 @@ def _introspect_with_retry(
     if request_digest:
         payload["request_digest"] = request_digest[:_DIGEST_MAX]
     if action_summary:
-        payload["action_summary"] = action_summary[:_SUMMARY_MAX]
+        action_summary = _cap_summary(action_summary)
+    if action_summary:
+        payload["action_summary"] = action_summary
     # Amount, currency and payee (1.17.0): sent exactly as the app gave them;
     # the hosted service judges the form and answers 400 invalid_fields. The
     # shared wire boundary (also for callers of this function): a value JSON
@@ -267,6 +269,22 @@ _METHOD_MAX = 20
 _ATTESTATION_MAX = 120
 _DIGEST_MAX = 128
 _SUMMARY_MAX = 200
+
+
+def _cap_summary(text: str) -> str:
+    """``text`` cut to the hosted summary limit, trimmed at the cut (1.17.0).
+
+    The hosted limit counts UTF-16 code units, so a character outside the
+    Basic Multilingual Plane (an emoji) counts as two; the cut is always
+    between characters. Reads no further than the cut.
+    """
+    units = 0
+    for index, char in enumerate(text):
+        units += 2 if ord(char) > 0xFFFF else 1
+        if units > _SUMMARY_MAX:
+            return text[:index].rstrip()
+    return text
+
 
 
 def _json_keeps_value(value) -> bool:
@@ -1215,6 +1233,10 @@ def require_scope(
     link) and accepts the retry that presents the
     ``X-AgentAdmit-Action-Attestation`` header. AgentAdmit does not verify
     the summary against the request; it proves what the human was shown.
+    The callable runs on the event loop, as it has since 1.11.0, so keep it
+    fast; ``action_money`` runs in the threadpool. Neither is called for a
+    request without a bearer token (1.17.0); both are called before the token
+    is verified, so they must not change anything.
 
     ``action_money`` (1.17.0, confirm-each-time routes): the amount, currency
     and payee of THIS action, as a mapping ``{"amount": "50.00", "currency":
@@ -1238,6 +1260,10 @@ def require_scope(
             request: Request = None,
             response: Response = None,
         ) -> dict:
+            if credentials is None:
+                # 1.17.0: no token, so the body is not read and no callback of
+                # the app runs; this raises the HTTP 401.
+                _authenticate_agent(credentials, request=request, scope_used=scope)
             raw = b""
             if request is not None:
                 try:
@@ -1265,10 +1291,12 @@ def require_scope(
                 if not isinstance(summary, str) or not summary.strip():
                     summary = None
                 else:
-                    summary = summary.strip()[:_SUMMARY_MAX]
+                    summary = _cap_summary(summary.strip())
             # Read once, before verify; a failure is HTTP 500 and verify is
-            # not called (1.17.0).
-            money = _read_action_money(
+            # not called (1.17.0). In the threadpool, as FastAPI runs any sync
+            # function of the app: a slow lookup does not block the event loop.
+            money = await run_in_threadpool(
+                _read_action_money,
                 action_money, None, request, request is not None,
                 body_parser=lambda: _parse_json_body(raw),
             )
