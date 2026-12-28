@@ -338,6 +338,13 @@ def test_the_reporting_gate_reports_a_refusal_behind_it_as_failed(kit, hosted):
     assert hosted.outcomes == [("row-1", "failed", "4xx")]
 
 
+def test_a_503_behind_the_reporting_gate_is_unknown(kit, hosted):
+    hosted.ledger_for = {"g": {}}  # the group's check answers without a verdict
+    outer = kit.gate(required_scope=SCOPE, report_outcome=True)
+    assert kit.run([outer, kit.gate(required_scope=SCOPE, scope_group="g")])[0] == 503
+    assert hosted.outcomes == [("row-1", "unknown", "5xx")]
+
+
 def test_a_stored_report_logs_no_error(kit, hosted, caplog):
     kit.run([kit.gate(required_scope=SCOPE, report_outcome=True)])
     assert hosted.outcomes == [("row-1", "executed", "2xx")]

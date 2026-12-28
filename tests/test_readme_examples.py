@@ -121,3 +121,37 @@ def test_a_person_goes_by_the_apps_own_sign_in(app, hosted):  # noqa: F811
     status, body = app(signed_in="p1")("GET", {})
     assert (status, "p1" in body) == (200, True)
     assert hosted.verifies == []
+
+
+def test_the_mcp_example_declares_the_scope_and_runs_only_a_permitted_call(monkeypatch):
+    sent, ran = [], []
+    answer = {"active": True, "scopes": ["read:orders"], "consent": {"granted": True}}
+
+    def post(url, json=None, **_):
+        sent.append(json)
+        return types.SimpleNamespace(status_code=200, json=lambda: answer)
+
+    monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(post=post))
+    monkeypatch.setenv("AGENTADMIT_API_KEY", "aa_test_dummy")
+    names = {
+        "SCOPE_MAP": {"list": "read:orders", "wipe": "delete:orders"},
+        "TOOL_HANDLERS": {"list": lambda *_: ran.append("list"), "wipe": lambda *_: ran.append("wipe")},
+    }
+    exec(block("MCP Server Integration"), names)
+
+    def call(tool="list", **changed):
+        answer.update({"active": True, "scopes": ["read:orders"], "consent": {"granted": True}, "error": None}, **changed)
+        names["handle_tool_call"](tool, {"agentadmit_token": "ag_at_x"})
+
+    call()
+    assert ran == ["list"]
+    assert sent == [{"token": "ag_at_x", "scope_used": "read:orders", "consent_first": True}]
+    for tool, changed, said in [
+        ("wipe", {}, "Missing scope"), ("other", {}, "Unknown tool"),
+        ("list", {"consent": {"granted": False}}, "consent_not_granted"), ("wipe", {"consent": {"granted": False}}, "consent_not_granted"),
+        ("list", {"consent": None}, "consent_not_granted"), ("list", {"active": "yes"}, "Invalid"),
+        ("list", {"scopes": "read:orders"}, "Missing scope"), ("list", {"error": "confirmation_required"}, "confirmation_required"),
+    ]:
+        with pytest.raises(PermissionError, match=said):
+            call(tool, **changed)
+    assert ran == ["list"]

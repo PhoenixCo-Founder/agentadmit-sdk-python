@@ -180,38 +180,46 @@ def handle_tool_call(name: str, arguments: dict) -> dict:
     if not token:
         raise PermissionError("agentadmit_token required")
     
-    # 2. Validate via AgentAdmit hosted service
+    # 2. The scope of this tool; a tool without one is refused
+    required_scope = SCOPE_MAP.get(name)
+    if not required_scope:
+        raise PermissionError(f"Unknown tool '{name}'")
+
+    # 3. Verify, declaring that scope; the hosted service decides consent first
     resp = requests.post(
         AGENTADMIT_VERIFY_URL,
         headers={
             "Authorization": f"Bearer {AGENTADMIT_API_KEY}",
             "Content-Type": "application/json",
         },
-        json={"token": token},
+        json={"token": token, "scope_used": required_scope, "consent_first": True},
         timeout=5,
+        allow_redirects=False,
     )
     if resp.status_code != 200:
         raise RuntimeError(f"AgentAdmit verification failed: {resp.status_code}")
     ctx = resp.json()
     # Invalid / expired / revoked tokens return HTTP 200 with active: false
-    if not ctx.get("active"):
+    if ctx.get("active") is not True:
         raise PermissionError("Invalid or expired token")
-    # active: true with an error means that this call is refused
+    # active: true with an error means that this call is refused, a
+    # confirm-each-time scope (confirmation_required) included
     if ctx.get("error"):
         raise PermissionError(ctx["error"])
 
-    # 3. The data owner's consent for external agents; no verdict is no grant
+    # 4. The data owner's consent for external agents, then the scope.
+    #    No verdict is no grant.
     if (ctx.get("consent") or {}).get("granted") is not True:
         raise PermissionError("consent_not_granted")
-
-    # 4. Check scope for this tool
-    required_scope = SCOPE_MAP.get(name)
-    if required_scope and required_scope not in ctx.get("scopes", []):
+    scopes = ctx.get("scopes")
+    if not isinstance(scopes, list) or required_scope not in scopes:
         raise PermissionError(f"Missing scope '{required_scope}'")
-    
+
     # 5. Run the tool
     return TOOL_HANDLERS[name](arguments, ctx)
 ```
+
+This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also send `request_digest`, `action_summary` and, on the retry, the agent's `action_attestation_id` (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
 
 For **HTTP transport** (FastAPI-based MCP servers), use the full SDK middleware. The agent sends the token via `Authorization: Bearer` header, same as any HTTP API.
 
@@ -498,10 +506,11 @@ Flask, and Django:
 
 ```python
 from fastapi import Depends
-from agentadmit import caller_consent
+from agentadmit import caller_consent, require_scope
 
-@app.get("/api/flights")
-def flights(auth_ctx: dict = Depends(caller_consent(required_scope="read:flights"))):
+# Consent first, then an agent-only scope gate; the two share one verify call.
+@app.get("/api/flights", dependencies=[Depends(caller_consent(required_scope="read:flights"))])
+def flights(auth_ctx: dict = Depends(require_scope("read:flights"))):
     # {"agent_id", "name", "source": "user_declared", "model": {"model_id", "name"} | None}
     named = auth_ctx.get("designated_agent")
     # {"platform", "model": {"id", "version"} | None}
@@ -685,6 +694,9 @@ async def pay(
 ):
     ...
 ```
+
+In these notes "verify" is this dependency's own verify call. The consent gate in
+front has verified the token once before it, without the scope.
 
 - `action_money` is a mapping or a function `(body, request)` like
   `action_summary`. Each value is a string in one accepted form, and the SDK
@@ -904,7 +916,7 @@ The option is on `caller_consent` since 1.17.0 (FastAPI, Flask and Django), and 
 
 The report goes out after the response and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 1.17.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 1.17.0 on differ). Nothing is reported for a person, for in-app AI, or for a stream that stopped part way. A failed report is logged as an error.
 
-A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported as `failed`. On a route where two gates verify for themselves, turn the option on at the last gate only.
+A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported by the status of that refusal: `failed` for a 403, `unknown` for a 503. On a route where two gates verify for themselves, turn the option on at the last gate only.
 
 In Flask and Django versions before 1.17.0 this option never sent a report, although this README said it did.
 

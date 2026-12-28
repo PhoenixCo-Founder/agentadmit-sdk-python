@@ -13,6 +13,8 @@ Quick Start:
     async def get_orders(
         caller=Depends(caller_consent(required_scope="read:orders")),
     ):
+        # An agent acts for caller["app_user_id"]. A person passes the gate:
+        # check your own sign-in here, as in the README's Quick Start.
         ...
 """
 
