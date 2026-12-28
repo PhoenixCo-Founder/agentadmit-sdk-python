@@ -14,8 +14,9 @@ import math
 import random
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime
-from typing import Annotated, Callable, Optional
+from typing import Annotated, Callable, NamedTuple, Optional
 
 import httpx
 import jwt
@@ -895,6 +896,12 @@ def _follow_reader(request, reader: dict, view: dict) -> dict:
 def _share_granted_context(request, token: str, scope_used: Optional[str], verified: dict, consent: dict) -> None:
     """Later scope gates and readers of this verified call see the verdict that
     decided it: the one the last consent gate went by, the Ledger's included."""
+    state = getattr(request, "state", None)
+    if state is not None:
+        decisions = getattr(state, "_agentadmit_gate_decisions", None)
+        if not isinstance(decisions, dict):
+            decisions = state._agentadmit_gate_decisions = {}
+        decisions[token] = GateDecision.of({**verified, "consent": consent})
     cache = getattr(getattr(request, "state", None), "_agentadmit_ctx_cache", None)
     if isinstance(cache, dict):
         key = (token, scope_used, True, _request_attestation(request), None, None, None)
@@ -902,6 +909,45 @@ def _share_granted_context(request, token: str, scope_used: Optional[str], verif
         for held in request.state._agentadmit_reader_ctx[key]:
             held["consent"] = consent
         _serve_later_gates(cache, key, reader)
+
+
+class GateDecision(NamedTuple):
+    """What a consent gate settled for the token it let through (1.17.0).
+
+    A scope or presence gate behind it that verifies for itself asks for
+    consent before the scope too, and holds its own answer against this.
+    """
+
+    owner: Optional[str]
+    consent: dict
+
+    @classmethod
+    def of(cls, ctx: dict) -> "GateDecision":
+        """From the caller context a consent gate permitted; the app may edit that one."""
+        return cls(ctx.get("app_user_id"), deepcopy(ctx["consent"]))
+
+    def refusal(self, ctx: dict) -> Optional[dict]:
+        """The 403 body when the gate's own answer refuses consent, else None.
+
+        Raises ValueError when that answer names another data owner, whose
+        consent nobody asked for.
+        """
+        if ctx.get("app_user_id") != self.owner:
+            raise ValueError("Two verify answers for this call name different users")
+        own = ctx.get("consent")
+        if isinstance(own, dict) and own.get("granted") is False:
+            return {"error": "consent_not_granted", "caller_class": "external_agent", "source": own.get("source")}
+        return None
+
+    def verdict(self) -> dict:
+        """The gate's verdict, which may be a scope group's from the Ledger."""
+        return deepcopy(self.consent)
+
+
+def _gate_decision(request, token: str):
+    """What a consent gate earlier in this request settled for this token, or None."""
+    decisions = getattr(getattr(request, "state", None), "_agentadmit_gate_decisions", None)
+    return decisions.get(token) if isinstance(decisions, dict) else None
 
 
 def _authenticate_agent(
@@ -966,6 +1012,9 @@ def _authenticate_agent(
 
     endpoint, http_method = _request_telemetry(request)
     max_retries = getattr(config, "max_retries", 3)
+    # Behind a consent gate that let this token through, a call that differs
+    # asks for consent before the scope as well (1.17.0).
+    decision = None if consent_first else _gate_decision(request, token)
     try:
         verify_response = _introspect_with_retry(
             url=config.agentadmit_verify_url,
@@ -977,7 +1026,7 @@ def _authenticate_agent(
             scope_used=scope_used,
             endpoint=endpoint,
             method=http_method,
-            consent_first=consent_first,
+            consent_first=consent_first or decision is not None,
             action_attestation_id=action_attestation_id,
             request_digest=request_digest,
             action_summary=action_summary,
@@ -1099,6 +1148,17 @@ def _authenticate_agent(
     consent = introspection_data.get("consent")
     if isinstance(consent, dict) and isinstance(consent.get("granted"), bool):
         context["consent"] = consent
+
+    if decision is not None:
+        try:
+            refused = decision.refusal(context)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=401, detail={"error": "invalid_token", "error_description": str(exc)},
+            )
+        if refused is not None:
+            raise HTTPException(status_code=403, detail=refused)
+        context["consent"] = decision.verdict()
 
     # Human-presence fact (WebAuthn step-up) rides along when the platform
     # returns it (additive). Same strictness as `active`: verified must be a

@@ -44,10 +44,10 @@ from django.http import JsonResponse
 from django.urls import path, resolve
 from django.conf import settings
 
-from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
+from agentadmit.auth import GateDecision, _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
 from agentadmit.config import load_config, get_config, get_scope_metadata, get_duration_options
 from agentadmit.exceptions import IntrospectionUnavailableError, RateLimitError, VerifyRefusedError, verify_refused_error
-from agentadmit.integrations._gate import OutcomeReport, Refusal, VerifiedCall, is_async_iterable, parse_bearer, settle_external_agent, settle_non_agent
+from agentadmit.integrations._gate import OutcomeReport, Refusal, VerifiedCall, decision_for, is_async_iterable, parse_bearer, settle_external_agent, settle_non_agent, verify_behind
 from agentadmit.models import AppAttestedPresence, revocation_receipt_fields
 from agentadmit.storage import create_storage
 
@@ -317,7 +317,10 @@ def _agent_ctx(token: str, request, scope: Optional[str] = None) -> dict:
     call = getattr(request, "_agentadmit_verified_call", None)
     if call is not None and call.answers(token, scope, _this_call(request)):
         return call.ctx
-    return _validate_agent_token(token, request=request, scope_used=scope)
+    return verify_behind(
+        call, token,
+        lambda first: _validate_agent_token(token, request=request, scope_used=scope, consent_first=first),
+    )
 
 
 def _answered_by_outer_gate(request, ctx: dict) -> bool:
@@ -326,13 +329,15 @@ def _answered_by_outer_gate(request, ctx: dict) -> bool:
 
 
 @contextlib.contextmanager
-def _serving(request, token: str, scope: Optional[str], ctx: dict):
-    """While the view runs, gates inside it reuse this verified call."""
+def _serving(request, token: str, scope: Optional[str], ctx: dict, decision: Optional[GateDecision] = None):
+    """While the view runs, gates inside it reuse this verified call.
+    ``decision`` comes from a consent gate; any other gate hands on the one of
+    the consent gate in front of it."""
     if _answered_by_outer_gate(request, ctx):
         yield  # the outer gate ends the record itself
         return
     outer = getattr(request, "_agentadmit_verified_call", None)
-    call = VerifiedCall(token, scope, _this_call(request), ctx)
+    call = VerifiedCall(token, scope, _this_call(request), ctx, decision or decision_for(outer, token))
     request._agentadmit_verified_call = call
     try:
         yield
@@ -546,7 +551,7 @@ def caller_consent(
                 _log_access(ctx, required_scope, request)
             request.agentadmit_user = ctx
             request.agentadmit_caller = ctx
-            with _serving(request, token, required_scope, ctx):
+            with _serving(request, token, required_scope, ctx, GateDecision.of(ctx)):
                 return _view_then_report(
                     view_func, request, args, kwargs, ctx.get("audit_row_id") if report_outcome else None,
                 )

@@ -57,6 +57,7 @@ class Hosted:
         self.ledger_for = {}
         self.row = "row-{}"
         self.scopes_when_denied = []
+        self.then = {}  # what every verify answer after the first says instead
 
     def post(self, url, headers=None, json=None, timeout=None, **_):
         req = httpx.Request("POST", url)
@@ -73,6 +74,8 @@ class Hosted:
                 if not self.consent["granted"]:
                     body["scopes"] = self.scopes_when_denied
                     del body["audit_row_id"]
+            if len(self.verifies) > 1:
+                body.update(self.then)
             return httpx.Response(200, json=body, request=req)
         assert url.endswith("/outcome"), url
         self.outcomes.append((url.split("/")[-2], json["outcome"], json["status_class"]))
@@ -589,6 +592,143 @@ def test_an_inner_gate_for_another_scope_verifies_itself(kit, hosted):
     hosted.scopes = [SCOPE, "delete:x"]
     kit.run([kit.gate(required_scope=SCOPE), kit.scope_gate("delete:x")])
     assert [v.get("scope_used") for v in hosted.verifies] == [SCOPE, "delete:x"]
+
+
+LATE = {"consent": {"granted": False, "source": "late"}}
+ENDED = [
+    # what the inner gate's own answer says -> status, error
+    ({"user_id": "u2"}, 401, "invalid_token"),
+    ({"user_id": "u2", "scopes": []}, 401, "invalid_token"),
+    (LATE, 403, "consent_not_granted"),
+    ({**LATE, "scopes": []}, 403, "consent_not_granted"),
+]
+
+
+def _as_put(view):
+    """Another call than the consent gate verified: a gate behind verifies for itself."""
+    def changed(*args, **kwargs):
+        if args:
+            args[0].method = "PUT"
+        else:
+            from flask import request
+            request.method = "PUT"
+        return view(*args, **kwargs)
+    return changed
+
+
+def _behind(kit, which):
+    aa = kit.aa if isinstance(kit, FlaskKit) else di
+    return {
+        "scope": [aa.require_scope(SCOPE)], "if_agent": [aa.require_scope_if_agent(SCOPE)],
+        "presence": [_as_put, aa.require_presence()],
+    }[which]
+
+
+@pytest.mark.parametrize("which", ["scope", "if_agent", "presence"])
+@pytest.mark.parametrize("then,status,error", ENDED)
+def test_a_gate_behind_ends_the_call_before_a_scope_answer(kit, hosted, which, then, status, error):
+    hosted.presence = {"verified": True}
+    hosted.then = then
+    got, body = kit.run([kit.gate(scope_group="g")] + _behind(kit, which))
+    body = json.loads(body)
+    assert (got, body["error"]) == (status, error)
+    assert "granted_scopes" not in body and "required_scope" not in body
+    assert [v.get("consent_first") for v in hosted.verifies] == [True, True]
+    assert kit.seen is None
+    if status == 403:
+        assert body == {"error": error, "caller_class": "external_agent", "source": "late"}
+
+
+@pytest.mark.parametrize("which", ["scope", "if_agent", "presence"])
+def test_a_gate_behind_keeps_what_the_consent_gate_settled(kit, hosted, which):
+    hosted.presence = {"verified": True}
+    hosted.ledger_for = {"g": {"granted": True, "source": "group", "deep": {"a": 1}}}
+
+    def meddle(view):
+        def edited(*args, **kwargs):
+            ctx = g.agent_ctx if isinstance(kit, FlaskKit) else args[0].agentadmit_user
+            ctx["consent"]["deep"].clear()
+            ctx["caller_class"] = "human_session"
+            return view(*args, **kwargs)
+        return edited
+
+    other = kit.scope_gate("delete:x")
+    hosted.scopes = [SCOPE, "delete:x"]
+    status, _ = kit.run([kit.gate(scope_group="g"), meddle] + _behind(kit, which) + [meddle, other])
+    assert status == 200
+    assert [v.get("consent_first") for v in hosted.verifies] == [True] * 3
+    assert (kit.agent["caller_class"], kit.agent["audit_row_id"]) == ("external_agent", "row-3")
+    assert kit.agent["consent"] == {"granted": True, "source": "group", "deep": {"a": 1}}
+
+
+def test_an_absent_verdict_behind_goes_by_the_consent_gate(kit, hosted):
+    hosted.then = {"consent": None}
+    assert kit.run([kit.gate(), kit.scope_gate(SCOPE)])[0] == 200
+    assert kit.agent["consent"]["source"] == "setting"
+
+
+def test_without_a_consent_gate_in_front_a_gate_asks_as_before(kit, hosted):
+    hosted.presence = {"verified": True}
+    hosted.then = {"user_id": "u2"}
+    outer = kit.aa.require_presence() if isinstance(kit, FlaskKit) else di.require_presence()
+    assert kit.run([outer, kit.scope_gate(SCOPE)])[0] == 200
+    assert not any("consent_first" in v for v in hosted.verifies)
+    assert "caller_class" not in kit.agent
+
+
+def test_another_token_behind_takes_nothing_over(kit, hosted):
+    hosted.then = {"consent": {"granted": False, "source": "late"}}
+
+    def swap(view):
+        def swapped(*args, **kwargs):
+            from flask import request as flask_request
+            environ = args[0].META if args else flask_request.environ
+            environ["HTTP_AUTHORIZATION"] = "Bearer ag_at_y"
+            return view(*args, **kwargs)
+        return swapped
+
+    assert kit.run([kit.gate(), swap, kit.scope_gate(SCOPE)])[0] == 200
+    assert [v.get("consent_first") for v in hosted.verifies] == [True, None]
+    assert "caller_class" not in kit.agent and kit.agent["consent"]["source"] == "late"
+
+
+@pytest.mark.parametrize("then,status,error", ENDED)
+def test_fastapi_a_gate_behind_ends_the_call_before_a_scope_answer(fast, hosted, then, status, error):
+    from fastapi import HTTPException
+
+    hosted.then = then
+    said = []
+    inner = require_scope(SCOPE)
+
+    def listening(request: Request, credentials=Depends(auth_mod.security)):
+        try:
+            return inner(credentials, request)
+        except HTTPException as exc:
+            said.append(exc.detail)
+            raise
+
+    assert fast(caller_consent(scope_group="g"), listening) == status
+    assert said[0]["error"] == error and "granted_scopes" not in said[0]
+    assert [v.get("consent_first") for v in hosted.verifies] == [True, True]
+
+
+def test_fastapi_a_gate_behind_keeps_the_group_decision(fast, hosted):
+    hosted.ledger_for = {"g": {"granted": True, "source": "group"}}
+    seen = []
+
+    def read(ctx=Depends(require_scope(SCOPE))):
+        seen.append((ctx["consent"]["source"], ctx["audit_row_id"]))
+
+    assert fast(caller_consent(scope_group="g"), read) == 200
+    assert seen == [("group", "row-2")]
+    hosted.then = {"consent": None}
+    assert fast(caller_consent(scope_group="g"), read) == 200
+    assert seen[1][0] == "group"
+
+
+def test_fastapi_a_gate_in_front_or_alone_asks_as_before(fast, hosted):
+    assert fast(require_scope(SCOPE), caller_consent()) == 200
+    assert [v.get("consent_first") for v in hosted.verifies] == [None, True]
 
 
 def test_a_failed_report_leaves_the_answer_and_is_logged(kit, hosted, caplog):

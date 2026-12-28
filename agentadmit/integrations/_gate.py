@@ -12,9 +12,10 @@ consent path, never read another class's preference, fail closed.
 
 from typing import Callable, Optional
 
-from agentadmit.auth import _close_if_coroutine, _report_outcome_from_status
+from agentadmit.auth import GateDecision, _close_if_coroutine, _report_outcome_from_status
 from agentadmit.config import using_config
 from agentadmit.consent import agent_consent_verdict, check_consent
+from agentadmit.exceptions import verify_refused_error
 
 
 class Refusal(Exception):
@@ -120,15 +121,17 @@ class VerifiedCall:
     ``live`` is True only while the view behind the outer gate runs. A record
     that outlives its call would let a later one skip verification. ``call``
     is what else the verification declared: method, path and attestation.
+    ``decision`` is what the consent gate in front settled, None without one.
     """
 
-    __slots__ = ("token", "scope", "call", "ctx", "live")
+    __slots__ = ("token", "scope", "call", "ctx", "decision", "live")
 
-    def __init__(self, token: str, scope: Optional[str], call: tuple, ctx: dict):
+    def __init__(self, token: str, scope: Optional[str], call: tuple, ctx: dict, decision: Optional[GateDecision] = None):
         self.token = token
         self.scope = scope
         self.call = call
         self.ctx = ctx
+        self.decision = decision
         self.live = True
 
     def answers(self, token: str, scope: Optional[str], call: tuple) -> bool:
@@ -141,6 +144,29 @@ class VerifiedCall:
             and (scope is None or self.scope == scope)
             and self.call == call
         )
+
+
+def decision_for(outer: Optional[VerifiedCall], token: str) -> Optional[GateDecision]:
+    """What a consent gate in front settled for this token, or None."""
+    return outer.decision if outer is not None and outer.live and outer.token == token else None
+
+
+def verify_behind(outer: Optional[VerifiedCall], token: str, verify: Callable) -> dict:
+    """A verify call of a gate's own: ``verify(consent_first)``.
+
+    Behind a consent gate that let the same token through it asks for consent
+    before the scope, as that gate did, and the context keeps the caller class
+    and the decision of that gate. The call ends when the new answer refuses
+    consent (403) or names another data owner (401).
+    """
+    decision = decision_for(outer, token)
+    ctx = verify(decision is not None)
+    if decision is None:
+        return ctx
+    refused = decision.refusal(ctx)
+    if refused is not None:
+        raise verify_refused_error(refused)
+    return {**ctx, "caller_class": "external_agent", "consent": decision.verdict()}
 
 
 class OutcomeReport:

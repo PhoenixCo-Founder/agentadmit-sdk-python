@@ -27,9 +27,9 @@ from typing import Callable, Optional
 import httpx
 from flask import Blueprint, Flask, g, has_app_context, has_request_context, jsonify, request
 
-from agentadmit.auth import _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
+from agentadmit.auth import GateDecision, _active_refusal_payload, _attach_agent_designation, _introspect_with_retry, _request_attestation, presence_verified
 from agentadmit.config import load_config, get_config, get_scope_metadata, get_duration_options, get_tier_limits
-from agentadmit.integrations._gate import OUTCOME_ENVIRON_KEY, OutcomeReport, OutcomeWSGI, Refusal, VerifiedCall, parse_bearer, settle_external_agent, settle_non_agent
+from agentadmit.integrations._gate import OUTCOME_ENVIRON_KEY, OutcomeReport, OutcomeWSGI, Refusal, VerifiedCall, decision_for, parse_bearer, settle_external_agent, settle_non_agent, verify_behind
 from agentadmit.models import AppAttestedPresence, revocation_receipt_fields
 from agentadmit.storage import create_storage, StorageBackend
 from agentadmit.exceptions import ConfigurationError, IntrospectionUnavailableError, RateLimitError, VerifyRefusedError, verify_refused_error
@@ -348,20 +348,24 @@ class AgentAdmitFlask:
         call = self._outer_call()
         if call is not None and call.answers(token, scope, self._this_call()):
             return call.ctx
-        return self._validate_agent_token(token, scope_used=scope)
+        return verify_behind(
+            call, token, lambda first: self._validate_agent_token(token, scope_used=scope, consent_first=first),
+        )
 
     def _answered_by_outer_gate(self, ctx: dict) -> bool:
         outer = self._outer_call()
         return outer is not None and outer.ctx is ctx
 
     @contextlib.contextmanager
-    def _serving(self, token: str, scope: Optional[str], ctx: dict):
-        """While the view runs, gates and readers inside it reuse this call."""
+    def _serving(self, token: str, scope: Optional[str], ctx: dict, decision: Optional[GateDecision] = None):
+        """While the view runs, gates and readers inside it reuse this call.
+        ``decision`` comes from a consent gate; any other gate hands on the
+        one of the consent gate in front of it."""
         if self._answered_by_outer_gate(ctx):
             yield  # the outer gate ends the record itself
             return
         outer = self._outer_call()
-        call = VerifiedCall(token, scope, self._this_call(), ctx)
+        call = VerifiedCall(token, scope, self._this_call(), ctx, decision or decision_for(outer, token))
         request.environ[self._call_key] = call
         try:
             yield
@@ -460,7 +464,7 @@ class AgentAdmitFlask:
                 g.agentadmit_caller = ctx
                 if report_outcome:
                     self._report_when_sent(ctx.get("audit_row_id"))
-                with self._serving(token, required_scope, ctx):
+                with self._serving(token, required_scope, ctx, GateDecision.of(ctx)):
                     return f(*args, **kwargs)
             return wrapped
         return decorator
