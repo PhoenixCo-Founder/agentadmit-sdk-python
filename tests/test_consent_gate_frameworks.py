@@ -56,6 +56,7 @@ class Hosted:
         self.presence = None
         self.ledger_for = {}
         self.row = "row-{}"
+        self.scopes_when_denied = []
 
     def post(self, url, headers=None, json=None, timeout=None, **_):
         req = httpx.Request("POST", url)
@@ -70,12 +71,14 @@ class Hosted:
             if self.consent is not None:
                 body["consent"] = self.consent
                 if not self.consent["granted"]:
-                    body["scopes"] = []
+                    body["scopes"] = self.scopes_when_denied
                     del body["audit_row_id"]
             return httpx.Response(200, json=body, request=req)
         assert url.endswith("/outcome"), url
         self.outcomes.append((url.split("/")[-2], json["outcome"], json["status_class"]))
-        return httpx.Response(self.outcome_status, json={"outcome_row_id": "o1", "outcome": json["outcome"], "error": "refused"}, request=req)
+        stored = 200 <= self.outcome_status < 300
+        answer = {"outcome_row_id": "o1", "outcome": json["outcome"]} if stored else {"error": "refused"}
+        return httpx.Response(self.outcome_status, json=answer, request=req)
 
     def call(self, method, route, json=None, **_):
         self.checks.append(json)
@@ -327,6 +330,18 @@ def test_a_presence_gate_outside_does_not_answer_for_a_scope(kit, hosted):
     outer = kit.aa.require_presence() if isinstance(kit, FlaskKit) else di.require_presence()
     kit.run([outer, kit.scope_gate(SCOPE)])
     assert [v.get("scope_used") for v in hosted.verifies] == [None, SCOPE]
+
+
+def test_the_reporting_gate_reports_a_refusal_behind_it_as_failed(kit, hosted):
+    refused = kit.run([kit.gate(required_scope=SCOPE, report_outcome=True), kit.scope_gate("other:x", report_outcome=True)])
+    assert refused[0] == 403
+    assert hosted.outcomes == [("row-1", "failed", "4xx")]
+
+
+def test_a_stored_report_logs_no_error(kit, hosted, caplog):
+    kit.run([kit.gate(required_scope=SCOPE, report_outcome=True)])
+    assert hosted.outcomes == [("row-1", "executed", "2xx")]
+    assert [r for r in caplog.records if r.levelname == "ERROR"] == []
 
 
 def test_one_call_is_logged_once(kit, hosted):

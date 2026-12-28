@@ -469,7 +469,7 @@ def report_outcome(audit_row_id: str, outcome: str, status_class: Optional[str] 
         receipt = None
     row = receipt.get("outcome_row_id") if isinstance(receipt, dict) else None
     # The hosted service names the row it stored and repeats the outcome.
-    if not isinstance(row, str) or not row or receipt.get("outcome") != outcome:
+    if not isinstance(row, str) or not row.strip() or receipt.get("outcome") != outcome:
         raise AgentAdmitErrorForOutcome(
             f"Outcome report answered HTTP {resp.status_code} with an unreadable receipt; it may have been stored"
         )

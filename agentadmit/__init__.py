@@ -5,14 +5,13 @@ AgentAdmit SDK for Python
 User-mediated AI agent authorization. Plug-and-play for any FastAPI app.
 
 Quick Start:
-    from agentadmit import AgentAdmitMiddleware, require_scope, require_scope_if_agent
+    from agentadmit import AgentAdmitMiddleware, caller_consent
 
     app.add_middleware(AgentAdmitMiddleware, config_path="agentadmit.yaml")
 
     @app.get("/api/orders")
     async def get_orders(
-        auth_ctx=Depends(get_current_user_or_agent),
-        _scope=Depends(require_scope_if_agent("read:orders")),
+        caller=Depends(caller_consent(required_scope="read:orders")),
     ):
         ...
 """

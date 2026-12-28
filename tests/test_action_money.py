@@ -367,6 +367,24 @@ def test_no_token_means_no_callback_and_no_body_read(hosted):
     assert hosted["bodies"] == []
 
 
+def test_fastapi_answers_malformed_json_for_a_declared_body_before_any_gate(hosted):
+    from pydantic import create_model
+
+    app = FastAPI()
+    gate = auth_mod.require_scope("write:payments", action_summary=lambda body, request: "Pay")
+    model = create_model("PaymentIn", amount=(str, ...))
+
+    @app.post("/api/payments")
+    def pay(payload: model, ctx=Depends(gate)):
+        return {}
+
+    r = TestClient(app).post("/api/payments", content="{", headers={"Content-Type": "application/json"})
+    assert r.status_code == 422
+    r = TestClient(app).post("/api/payments", json={"amount": "50.00"})
+    assert r.status_code == 401
+    assert hosted["bodies"] == []
+
+
 def test_without_a_token_the_dependency_never_asks_for_the_body(hosted):
     import asyncio
     import inspect

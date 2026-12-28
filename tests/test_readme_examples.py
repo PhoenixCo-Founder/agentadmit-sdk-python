@@ -1,15 +1,17 @@
 """The first examples of the README, run as printed."""
 
 import re
+import sys
 import types
 from pathlib import Path
 
 import pytest
-from django.test import RequestFactory
-from django.urls import path
+from django.test import Client, override_settings
+from django.urls import clear_url_caches, path
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from agentadmit import middleware as fastapi_middleware
 from agentadmit.integrations import django_integration as di
 from tests.test_consent_gate_frameworks import AGENT, config_path, hosted  # noqa: F401  (fixtures)
 
@@ -38,25 +40,35 @@ def own_code(signed_in):
 def app(request, hosted, config_path, monkeypatch):  # noqa: F811
     hosted.scopes = ["read:orders", "create:orders"]
     monkeypatch.chdir(Path(config_path).parent)
+    # The FastAPI middleware sends the scope catalog when it starts.
+    synced = []
+    monkeypatch.setattr(fastapi_middleware, "_sync_scopes_to_hosted_service", synced.append)
+    settings = {}
+    if request.param == "django":
+        exec(block("Django Integration").split("# views.py", 1)[0], settings)
+        urls = types.ModuleType("readme_urls")
+        urls.urlpatterns = []
+        monkeypatch.setitem(sys.modules, "readme_urls", urls)
+        monkeypatch.setattr(di, "_config", None)
+        overridden = override_settings(
+            MIDDLEWARE=settings["MIDDLEWARE"], AGENTADMIT_CONFIG=settings["AGENTADMIT_CONFIG"], ROOT_URLCONF="readme_urls",
+        )
+        overridden.enable()
+        request.addfinalizer(overridden.disable)
 
     def build(signed_in=None):
         names = own_code(signed_in)
         if request.param == "django":
-            monkeypatch.setattr(di, "_config", None)
             exec(block("Django Integration").split("# views.py", 1)[1], names)
-            di._init()
-            urls = types.ModuleType("readme_urls")
-            urls.urlpatterns = [path("api/orders", names["OrdersView"].as_view())]
-            view = urls.urlpatterns[0].callback
+            urls.urlpatterns[:] = [path("api/orders", names["OrdersView"].as_view())]
+            clear_url_caches()
+            client = Client()
 
             def call(method, headers):
-                rq = RequestFactory().generic(
+                response = client.generic(
                     method, "/api/orders", data='{"item": "x"}' if method == "POST" else "",
                     content_type="application/json", headers=headers,
                 )
-                rq.urlconf = urls
-                response = di.AgentAdmitMiddleware(view)(rq)
-                response.close()
                 return response.status_code, response.content.decode()
             return call
         if request.param == "flask":
@@ -75,6 +87,7 @@ def app(request, hosted, config_path, monkeypatch):  # noqa: F811
 
         def call(method, headers):
             r = client.request(method, "/api/orders", headers=headers, json={"item": "x"} if method == "POST" else None)
+            assert synced
             return r.status_code, r.text
         return call
 
@@ -94,7 +107,13 @@ def test_an_agent_reads_and_writes_as_the_user_in_its_token(app, hosted):  # noq
 
 def test_external_agents_switched_off_are_refused(app, hosted):  # noqa: F811
     hosted.consent = {"caller_class": "external_agent", "granted": False, "source": "user"}
-    assert app()("GET", AGENT)[0] == 403
+    hosted.scopes_when_denied = hosted.scopes  # a check of the scope alone would let the call on
+    call = app()
+    for method in ("GET", "POST"):
+        status, body = call(method, AGENT)
+        assert (status, "consent_not_granted" in body) == (403, True)
+    assert [v["consent_first"] for v in hosted.verifies] == [True, True]
+    assert hosted.outcomes == []
 
 
 def test_a_person_goes_by_the_apps_own_sign_in(app, hosted):  # noqa: F811

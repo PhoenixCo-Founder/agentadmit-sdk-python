@@ -196,13 +196,20 @@ def handle_tool_call(name: str, arguments: dict) -> dict:
     # Invalid / expired / revoked tokens return HTTP 200 with active: false
     if not ctx.get("active"):
         raise PermissionError("Invalid or expired token")
-    
-    # 3. Check scope for this tool
+    # active: true with an error means that this call is refused
+    if ctx.get("error"):
+        raise PermissionError(ctx["error"])
+
+    # 3. The data owner's consent for external agents; no verdict is no grant
+    if (ctx.get("consent") or {}).get("granted") is not True:
+        raise PermissionError("consent_not_granted")
+
+    # 4. Check scope for this tool
     required_scope = SCOPE_MAP.get(name)
     if required_scope and required_scope not in ctx.get("scopes", []):
         raise PermissionError(f"Missing scope '{required_scope}'")
     
-    # 4. Run the tool
+    # 5. Run the tool
     return TOOL_HANDLERS[name](arguments, ctx)
 ```
 
@@ -269,10 +276,10 @@ Flask and Django have the same gate since 1.17.0 (`aa.caller_consent(...)` and `
 What the gate does with an agent's call:
 
 - **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
-- **One verify call.** Since 1.17.0, a scope or presence gate behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, or when it sends a summary, a body digest or money. Each successful verify counts toward the daily limit on calls the user set.
+- **One verify call.** Since 1.17.0, a scope or presence gate behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it enforces another scope, or a scope this gate did not name, and when it sends a summary or money. Each successful verify counts toward the daily limit on calls the user set.
 - **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `scope_group` set, since 1.17.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
 - **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
-- **Your own classifier.** `classify_non_agent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. In FastAPI any other answer is treated as a person's call, and since 1.17.0 logged once as an error, without the value. The Flask and Django gates refuse it with 500.
+- **Your own classifier.** `classify_non_agent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. In FastAPI `external_agent` for a request without an AgentAdmit token is refused with 401, and a value that is none of the three is treated as a person's call and, since 1.17.0, logged once as an error, without the value. The Flask and Django gates refuse any other answer than the first two with 500.
 
 ## Presence Verification (WebAuthn Step-Up)
 
@@ -288,9 +295,12 @@ if not presence_verified(auth_ctx):
 Guard sensitive endpoints with the fail-closed dependency; a connection without a completed ceremony gets a 403 `presence_required`:
 
 ```python
-from agentadmit import require_presence
+from agentadmit import caller_consent, require_presence
 
-@app.post("/api/transfers")
+@app.post(
+    "/api/transfers",
+    dependencies=[Depends(caller_consent(required_scope="write:transfers"))],
+)
 async def create_transfer(agent_ctx=Depends(require_presence())):
     ...
 ```
@@ -488,10 +498,10 @@ Flask, and Django:
 
 ```python
 from fastapi import Depends
-from agentadmit import require_scope
+from agentadmit import caller_consent
 
 @app.get("/api/flights")
-def flights(auth_ctx: dict = Depends(require_scope("read:flights"))):
+def flights(auth_ctx: dict = Depends(caller_consent(required_scope="read:flights"))):
     # {"agent_id", "name", "source": "user_declared", "model": {"model_id", "name"} | None}
     named = auth_ctx.get("designated_agent")
     # {"platform", "model": {"id", "version"} | None}
@@ -585,9 +595,12 @@ How a call flows:
    the call proceeds. The audit row names the confirmation.
 
 ```python
-from agentadmit.auth import require_scope
+from agentadmit import caller_consent, require_scope
 
-@app.post("/api/payments")
+@app.post(
+    "/api/payments",
+    dependencies=[Depends(caller_consent())],  # the data owner's consent; names no scope here
+)
 async def pay(
     payload: PaymentIn,
     agent_ctx=Depends(require_scope(
@@ -597,6 +610,12 @@ async def pay(
 ):
     ...
 ```
+
+`require_scope` does not read the data owner's consent, so `caller_consent()`
+stands in front. Give the scope to `require_scope` only: the consent gate sends
+no summary, and a confirmation asked for by its own scoped verify call would not
+cover it. The two gates verify the call separately, and each successful verify
+counts toward the daily limit on calls the user set.
 
 `action_summary` receives the parsed JSON body (or `None`) and the request.
 When it is given, the dependency reads the body once (Starlette caches it for
@@ -646,9 +665,12 @@ passkey signs. A call that is not a payment gives no `action_money`, and
 nothing about it changes.
 
 ```python
-from agentadmit.auth import require_scope
+from agentadmit import caller_consent, require_scope
 
-@app.post("/api/payments")
+@app.post(
+    "/api/payments",
+    dependencies=[Depends(caller_consent())],  # the data owner's consent; names no scope here
+)
 async def pay(
     payload: PaymentIn,
     agent_ctx=Depends(require_scope(
@@ -683,7 +705,9 @@ async def pay(
 - `action_money` runs in a worker thread, so a slow function does not hold up
   other requests. `action_summary` runs on the event loop, as in every earlier
   version: keep it fast. For a request without a bearer token neither of them
-  runs and the body is not read.
+  runs and the SDK does not read the body. FastAPI itself reads a body your
+  route declares (`payload: PaymentIn`) before any dependency runs, so it
+  answers malformed JSON with its own 422, with or without a token.
 - Return `None` for an action without money. Anything else that is not a
   mapping with an amount and a currency fails the call with
   `ActionMoneyOptionError` (HTTP 500 `server_error` from `require_scope`), and
@@ -878,7 +902,9 @@ async def create_order(caller=Depends(caller_consent(required_scope="create:orde
 
 The option is on `caller_consent` since 1.17.0 (FastAPI, Flask and Django), and on `require_scope`; Flask and Django also have it on `require_scope_if_agent`. FastAPI needs `AgentAdmitMiddleware` for it, so that the SDK can see the final status; without it the SDK logs one error and reports nothing. In Django install the middleware too: without it only a response the view returns is reported, not a raised exception.
 
-The report goes out after the response and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 1.17.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 1.17.0 on differ). Nothing is reported for a person, for in-app AI, for a call a gate refused, or for a stream that stopped part way. A call that two gates share has one report. A failed report is logged as an error.
+The report goes out after the response and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 1.17.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 1.17.0 on differ). Nothing is reported for a person, for in-app AI, or for a stream that stopped part way. A failed report is logged as an error.
+
+A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report. When a gate behind the reporting gate refuses the call, the reporting gate's row is reported as `failed`. On a route where two gates verify for themselves, turn the option on at the last gate only.
 
 In Flask and Django versions before 1.17.0 this option never sent a report, although this README said it did.
 
@@ -924,7 +950,7 @@ The AgentAdmit Python SDK runs server-side and does not interact with app stores
 
 ### What the SDK does NOT do
 - Does not collect end-user PII (such as name, email, or device identifiers) on its own - each introspection request sends the opaque access token and your API key, plus what your app passes for a confirm-each-time action: the `action_summary` text and, with `action_money`, the amount, currency and payee. A payee is often a person's name, and the hosted service stores these values with the confirmation. The request path is sent too, without its query string: do not put personal data in a path. The `action_summary` text is trimmed and cut to at most 200 UTF-16 code units, the unit the hosted limit is counted in (many emoji count as two)
-- Does not perform passive background telemetry or analytics - network calls occur only when an agent's token is validated, a consent switch is checked, an outcome is reported, or your own code calls one of the SDK's clients
+- Does not perform passive background telemetry or analytics - network calls occur only when an agent's token is validated, a consent switch is checked, an outcome is reported, your own code calls one of the SDK's clients, or `AgentAdmitMiddleware` (FastAPI) starts: it then sends the scopes of `agentadmit.yaml` (name, description, category, role, confirm-each-time mark) to your app's catalog. `sync_scopes=False` on the middleware turns that off; `agentadmit sync` sends them by hand
 
 ### What the AgentAdmit hosted service records
 On every token validation, AgentAdmit's `/api/v1/verify` endpoint receives the access token and API key, resolves the token to its `user_id`, `connection_id`, granted `scopes`, and `agent_label`, and records per-call metadata (including the endpoint and timestamp) for billing, audit logging, the security alerts engine, and usage metering. This is integral to how AgentAdmit works and applies to both Test Mode and live keys. See the "Mandatory introspection" notes above and the [compliance guide](https://agentadmit.com/docs/compliance) for the full data-handling description.

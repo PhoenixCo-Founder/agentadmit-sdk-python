@@ -2,7 +2,7 @@
 
 Versions before 1.17.0 are listed under the repository's tags and releases.
 
-## Unreleased (1.17.0)
+## 1.17.0 (2026-12)
 
 ### Added
 
@@ -18,10 +18,10 @@ Versions before 1.17.0 are listed under the repository's tags and releases.
 - A scope or presence gate behind the consent gate uses its verify answer when it would ask the same. Django's middleware leaves an agent's call to the gate on the view. Before, such calls were verified and counted twice. A call that two gates share has one outcome report.
 - A manual outcome report fails when a success answer does not name the stored row and repeat the outcome; the report may have been stored.
 - A consent check answer without a true or false `granted` is refused.
-- In FastAPI `classify_non_agent` returning an unknown value is still treated as a person, now with one error line that does not print the value. The new Flask and Django gates refuse it with 500.
-- The action summary is cut at 200 UTF-16 code units (it was 200 code points), between characters.
-- For a confirm-each-time route a request without a bearer token is refused before its body is read.
-- README: the first example uses the consent gate.
+- In FastAPI `classify_non_agent` returning a value that is no caller class is still treated as a person, now with one error line that does not print the value. The new Flask and Django gates refuse it with 500.
+- The action summary is cut at 200 UTF-16 code units (it was 200 code points) and never splits a surrogate pair.
+- For a confirm-each-time route the SDK refuses a request without a bearer token before it reads the body.
+- README: every example of a route that serves a user's data uses the consent gate.
 
 ### Fixed
 

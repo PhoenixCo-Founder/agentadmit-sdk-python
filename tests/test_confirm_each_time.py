@@ -283,9 +283,10 @@ def test_a_refused_outcome_report_raises_its_own_error_whatever_the_body(monkeyp
 @pytest.mark.parametrize("body", [
     "", "<html>", '{"outcome_row_id":"o', "null", "[]", '"x"', "{}", '{"error":"not stored"}', '{"outcome_row_id":"o1"}',
     '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome":"executed"}', '{"outcome_row_id":"o1","outcome":"failed"}',
+    '{"outcome_row_id":"  ","outcome":"executed"}',
 ])
 def test_an_answer_that_is_no_receipt_is_a_failed_report(monkeypatch, body):
-    from agentadmit import auth as auth_mod
+    monkeypatch.setattr(auth_mod, "get_config", _fake_config)
     sent = []
 
     def fake_post(url, **_):
