@@ -1092,16 +1092,31 @@ def test_fastapi_an_apps_own_consent_first_gate_serves_later_dependencies(fast, 
     assert len(hosted.verifies) == 1
 
 
-@pytest.mark.parametrize("own, managed", [
-    ("\U0001F600" * 150, "\U0001F600" * 150), ("", None),
+@pytest.mark.parametrize("own, digest, managed, verifies", [
+    ("\U0001F600" * 150, None, "\U0001F600" * 150, 1), ("", None, None, 1), ("Pay A", "", "Pay A", 1),
+    ("Pay A", None, "Pay B", 2), ("Pay A", "sha256:other", "Pay A", 2),
 ])
-def test_fastapi_an_apps_own_gate_shares_the_call_it_words_the_same(fast, hosted, own, managed):
+def test_fastapi_an_apps_own_gate_shares_the_call_it_words_the_same(fast, hosted, own, digest, managed, verifies):
     async def gate(request: Request, credentials=Depends(auth_mod.security)):
+        sent = auth_mod.request_digest_for(await request.body()) if digest is None else digest
         get_agentadmit_user(credentials, request=request, scope_used=SCOPE, consent_first=True,
-                            request_digest=auth_mod.request_digest_for(await request.body()), action_summary=own)
+                            request_digest=sent, action_summary=own)
 
     assert fast(gate, require_scope(SCOPE, action_summary=lambda body, request: managed)) == 200
-    assert len(hosted.verifies) == 1
+    assert len(hosted.verifies) == verifies
+
+
+def test_a_digest_is_cut_before_the_call_is_looked_up(fast, hosted):
+    from types import SimpleNamespace
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    fast()  # loads the config
+    hosted.verifies.clear()
+    creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials="ag_at_x")
+    request = SimpleNamespace(state=SimpleNamespace(), headers={}, url=SimpleNamespace(path="/x"), method="POST")
+    for digest in ("d" * 128 + "a", "d" * 128 + "b", "d" * 127 + "x"):
+        get_agentadmit_user(creds, request=request, scope_used=SCOPE, request_digest=digest)
+    assert [v["request_digest"] for v in hosted.verifies] == ["d" * 128, "d" * 127 + "x"]
 
 
 def test_fastapi_a_reader_of_another_call_keeps_its_own_verdict(fast, hosted):
