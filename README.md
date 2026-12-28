@@ -215,11 +215,16 @@ def handle_tool_call(name: str, arguments: dict) -> dict:
     if not isinstance(scopes, list) or required_scope not in scopes:
         raise PermissionError(f"Missing scope '{required_scope}'")
 
-    # 5. Run the tool
-    return TOOL_HANDLERS[name](arguments, ctx)
+    # 5. The tool works on this user's data; without a user there is none
+    user_id = ctx.get("user_id")
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise PermissionError("The verify answer names no user")
+
+    # 6. Run the tool
+    return TOOL_HANDLERS[name](arguments, user_id)
 ```
 
-This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also send `request_digest`, `action_summary` and, on the retry, the agent's `action_attestation_id` (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
+This example does not carry a confirmation: a tool whose scope is confirm-each-time stays refused. To offer one, also send `request_digest` and `action_summary`, give the agent the `confirmation` block of the refusal without running the tool, and send its `action_session_id` back as `action_attestation_id` on the retry (see [Confirm Each Time](#confirm-each-time-exercise-time-human-confirmation)).
 
 For **HTTP transport** (FastAPI-based MCP servers), use the full SDK middleware. The agent sends the token via `Authorization: Bearer` header, same as any HTTP API.
 
