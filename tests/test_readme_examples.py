@@ -124,7 +124,7 @@ def test_a_person_goes_by_the_apps_own_sign_in(app, hosted):  # noqa: F811
 
 
 def test_the_mcp_example_declares_the_scope_and_runs_only_a_permitted_call(monkeypatch):
-    sent, ran = [], []
+    sent, ran, ABSENT = [], [], object()
     answer = {"active": True, "user_id": "u1", "scopes": ["read:orders"], "consent": {"granted": True}}
 
     def post(url, json=None, **_):
@@ -141,6 +141,8 @@ def test_the_mcp_example_declares_the_scope_and_runs_only_a_permitted_call(monke
 
     def call(tool="list", **changed):
         answer.update({"active": True, "user_id": "u1", "scopes": ["read:orders"], "consent": {"granted": True}, "error": None}, **changed)
+        for key in [key for key, value in answer.items() if value is ABSENT]:
+            del answer[key]
         names["handle_tool_call"](tool, {"agentadmit_token": "ag_at_x"})
 
     call()
@@ -150,7 +152,7 @@ def test_the_mcp_example_declares_the_scope_and_runs_only_a_permitted_call(monke
         ("wipe", {}, "Missing scope"), ("other", {}, "Unknown tool"),
         ("list", {"consent": {"granted": False}}, "consent_not_granted"), ("wipe", {"consent": {"granted": False}}, "consent_not_granted"),
         ("list", {"consent": None}, "consent_not_granted"), ("list", {"active": "yes"}, "Invalid"),
-        ("list", {"user_id": None}, "names no user"), ("list", {"user_id": " "}, "names no user"), ("list", {"user_id": 7}, "names no user"),
+        ("list", {"user_id": ABSENT}, "names no user"), ("list", {"user_id": None}, "names no user"), ("list", {"user_id": " "}, "names no user"), ("list", {"user_id": 7}, "names no user"),
         ("list", {"scopes": "read:orders"}, "Missing scope"), ("list", {"error": "confirmation_required"}, "confirmation_required"),
     ]:
         with pytest.raises(PermissionError, match=said):
