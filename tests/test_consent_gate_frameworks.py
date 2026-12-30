@@ -961,7 +961,10 @@ def test_django_code_before_the_gate_sees_an_agent_with_no_rights(dj, hosted):
         return wrapped
 
     dj.run([outer, di.caller_consent(required_scope=SCOPE)])
-    assert seen["verified"] is False and not seen["scopes"] and seen["user"] is None
+    # The README documents this shape: an app's own code may meet it there.
+    assert seen == {"auth_type": "agent", "verified": False, "user": None, "connection": None, "scopes": ()}
+    assert len(hosted.verifies) == 1
+    assert dj.agent["user"] and dj.agent["app_user_id"] and dj.agent["scopes"] == [SCOPE]
 
 
 def test_django_a_view_swapped_after_the_lookup_is_verified(dj, hosted):

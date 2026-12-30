@@ -158,6 +158,7 @@ class OrdersView(View):
 
 - `caller_consent` for Django is new in 1.17.0. It decides the data owner's consent for external agents first, then the scope; `require_scope` and `require_scope_if_agent` check the scope only. On a function view use it as a plain decorator.
 - Since 1.17.0 the middleware leaves an agent's call to the gate on the view, so the call is verified once. On a view without a gate the middleware verifies it, as before.
+- While a call is left to that gate, `request.agentadmit_user` is a placeholder until the gate has verified it: `verified` is `False`, `user` and `connection` are `None`, `scopes` is empty, and there is no `app_user_id`. Code of yours that runs in between, a middleware listed after AgentAdmit's or a decorator outside the gate, must not read the user or the scopes from it: read them in the view. Before 1.17.0 the middleware had verified the call by then.
 - Django's CSRF check refuses a POST without a CSRF token, an agent's included. Exempt such a view with `csrf_exempt` only when your own sign-in check still enforces CSRF for people.
 - `request.agentadmit_caller` holds the caller context for every class, `request.agentadmit_user` for an agent only. Async views are not supported by these decorators.
 
