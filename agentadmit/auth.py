@@ -1106,7 +1106,7 @@ def _finish_scope_check(agent_ctx: dict, scope: str) -> dict:
                 "error": "insufficient_scope",
                 "required_scope": scope,
                 "granted_scopes": granted_scopes,
-                "message": f"This action requires '{scope}' scope. The user can grant additional scopes through AgentAdmit settings.",
+                "message": f"This action requires '{scope}' scope. Adding it takes a new connection that the user authorizes.",
             },
         )
     log_agent_access(agent_ctx=agent_ctx, scope_used=scope)
@@ -1233,7 +1233,7 @@ def require_scope(
                     "error": "insufficient_scope",
                     "required_scope": scope,
                     "granted_scopes": granted_scopes,
-                    "message": f"This action requires '{scope}' scope. The user can grant additional scopes through AgentAdmit settings.",
+                    "message": f"This action requires '{scope}' scope. Adding it takes a new connection that the user authorizes.",
                 },
             )
 
@@ -1328,7 +1328,7 @@ def require_scope_if_agent(scope: str):
                     "error": "insufficient_scope",
                     "required_scope": scope,
                     "granted_scopes": granted_scopes,
-                    "message": f"This action requires '{scope}' scope. The user can grant additional scopes through AgentAdmit settings.",
+                    "message": f"This action requires '{scope}' scope. Adding it takes a new connection that the user authorizes.",
                 },
             )
 
