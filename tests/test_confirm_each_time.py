@@ -271,6 +271,34 @@ def test_report_outcome_posts_exact_status_class(monkeypatch):
     assert result["outcome_row_id"] == "22222222-2222-4222-8222-222222222222"
 
 
+@pytest.mark.parametrize("body", [[], "no", None, 7])
+def test_a_refused_outcome_report_raises_its_own_error_whatever_the_body(monkeypatch, body):
+    monkeypatch.setattr(auth_mod, "get_config", lambda: _fake_config())
+    monkeypatch.setattr(auth_mod.httpx, "post", lambda url, **_: httpx.Response(
+        409, json=body, request=httpx.Request("POST", url)))
+    with pytest.raises(auth_mod.AgentAdmitErrorForOutcome, match="HTTP 409"):
+        report_outcome("11111111-1111-4111-8111-111111111111", "executed", "2xx")
+
+
+@pytest.mark.parametrize("body", [
+    "", "<html>", '{"outcome_row_id":"o', "null", "[]", '"x"', "{}", '{"error":"not stored"}', '{"outcome_row_id":"o1"}',
+    '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome":"executed"}', '{"outcome_row_id":"o1","outcome":"failed"}',
+    '{"outcome_row_id":"  ","outcome":"executed"}',
+])
+def test_an_answer_that_is_no_receipt_is_a_failed_report(monkeypatch, body):
+    monkeypatch.setattr(auth_mod, "get_config", _fake_config)
+    sent = []
+
+    def fake_post(url, **_):
+        sent.append(url)
+        return httpx.Response(201, content=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(auth_mod.httpx, "post", fake_post)
+    with pytest.raises(auth_mod.AgentAdmitErrorForOutcome, match="HTTP 201 .*may have been stored"):
+        auth_mod.report_outcome("row-1", "executed", "2xx")
+    assert len(sent) == 1
+
+
 def test_fastapi_outcome_reporting_uses_final_response_status(monkeypatch):
     from starlette.responses import JSONResponse
     from agentadmit import middleware as middleware_mod
@@ -313,7 +341,7 @@ def test_fastapi_outcome_reporting_uses_final_response_status(monkeypatch):
 
     res = TestClient(app).post("/api/x", headers={"Authorization": "Bearer ag_at_x"})
     assert res.status_code == 503
-    assert captured == [{"outcome": "failed", "status_class": "5xx"}]
+    assert captured == [{"outcome": "unknown", "status_class": "5xx"}]
 
 
 def test_get_agentadmit_user_accepts_custom_gate_telemetry(monkeypatch):

@@ -46,6 +46,7 @@ def _req(headers=None, path_params=None):
 
 
 AGENT_CTX = {
+    "app_user_id": "user_1",
     "user": {"user_id": "user_1"},
     "connection": {"connection_id": "conn_1"},
     "scopes": ["read:things"],
@@ -133,7 +134,7 @@ def test_external_absent_verdict_resolved_via_ledger_allow(monkeypatch):
     def ledger(owner, cls, sg=None):
         calls.append((owner, cls, sg))
         return {"caller_class": "external_agent", "granted": True, "source": "app_default"}
-    monkeypatch.setattr(cc_mod, "check_consent", ledger)
+    monkeypatch.setattr("agentadmit.consent.check_consent", ledger)
     ctx = caller_consent()(request=_req(), credentials=_creds("ag_at_tok"))
     assert ctx["caller_class"] == "external_agent"
     assert calls == [("user_1", "external_agent", None)]
@@ -142,7 +143,7 @@ def test_external_absent_verdict_resolved_via_ledger_allow(monkeypatch):
 
 def test_external_absent_verdict_ledger_denies(monkeypatch):
     monkeypatch.setattr(cc_mod, "get_agentadmit_user", lambda creds, **kw: dict(AGENT_CTX_NO_VERDICT))
-    monkeypatch.setattr(cc_mod, "check_consent", lambda o, c, sg=None: {"caller_class": "external_agent", "granted": False, "source": "setting"})
+    monkeypatch.setattr("agentadmit.consent.check_consent", lambda o, c, sg=None: {"caller_class": "external_agent", "granted": False, "source": "setting"})
     with pytest.raises(HTTPException) as ei:
         caller_consent()(request=_req(), credentials=_creds("ag_at_tok"))
     assert ei.value.status_code == 403
@@ -153,7 +154,7 @@ def test_external_absent_verdict_ledger_error_fails_closed(monkeypatch):
     monkeypatch.setattr(cc_mod, "get_agentadmit_user", lambda creds, **kw: dict(AGENT_CTX_NO_VERDICT))
     def boom(o, c, sg=None):
         raise RuntimeError("ledger unreachable")
-    monkeypatch.setattr(cc_mod, "check_consent", boom)
+    monkeypatch.setattr("agentadmit.consent.check_consent", boom)
     with pytest.raises(HTTPException) as ei:
         caller_consent()(request=_req(), credentials=_creds("ag_at_tok"))
     assert ei.value.status_code == 503
@@ -164,7 +165,7 @@ def test_external_malformed_verdict_treated_as_absent(monkeypatch):
     """granted must be a real boolean — a truthy string is not a verdict."""
     ctx = dict(AGENT_CTX, consent={"caller_class": "external_agent", "granted": "yes", "source": "setting"})
     monkeypatch.setattr(cc_mod, "get_agentadmit_user", lambda creds, **kw: ctx)
-    monkeypatch.setattr(cc_mod, "check_consent", lambda o, c, sg=None: {"caller_class": "external_agent", "granted": False, "source": "setting"})
+    monkeypatch.setattr("agentadmit.consent.check_consent", lambda o, c, sg=None: {"caller_class": "external_agent", "granted": False, "source": "setting"})
     with pytest.raises(HTTPException) as ei:
         caller_consent()(request=_req(), credentials=_creds("ag_at_tok"))
     assert ei.value.detail["error"] == "consent_not_granted"

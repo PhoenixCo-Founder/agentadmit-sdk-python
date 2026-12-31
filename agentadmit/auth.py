@@ -14,8 +14,9 @@ import math
 import random
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime
-from typing import Annotated, Callable, Optional
+from typing import Annotated, Callable, NamedTuple, Optional
 
 import httpx
 import jwt
@@ -134,7 +135,9 @@ def _introspect_with_retry(
     if request_digest:
         payload["request_digest"] = request_digest[:_DIGEST_MAX]
     if action_summary:
-        payload["action_summary"] = action_summary[:_SUMMARY_MAX]
+        action_summary = _cap_summary(action_summary)
+    if action_summary:
+        payload["action_summary"] = action_summary
     # Amount, currency and payee (1.17.0): sent exactly as the app gave them;
     # the hosted service judges the form and answers 400 invalid_fields. The
     # shared wire boundary (also for callers of this function): a value JSON
@@ -267,6 +270,22 @@ _METHOD_MAX = 20
 _ATTESTATION_MAX = 120
 _DIGEST_MAX = 128
 _SUMMARY_MAX = 200
+
+
+def _cap_summary(text: str) -> str:
+    """``text`` cut to the hosted summary limit, trimmed at the cut (1.17.0).
+
+    The hosted limit counts UTF-16 code units, so a character outside the
+    Basic Multilingual Plane (an emoji) counts as two; the cut is always
+    between characters. Reads no further than the cut.
+    """
+    units = 0
+    for index, char in enumerate(text):
+        units += 2 if ord(char) > 0xFFFF else 1
+        if units > _SUMMARY_MAX:
+            return text[:index].rstrip()
+    return text
+
 
 
 def _json_keeps_value(value) -> bool:
@@ -402,9 +421,17 @@ def status_class_for(status_code: Optional[int]) -> Optional[str]:
 
 
 def outcome_for_status(status_code: Optional[int]) -> Optional[str]:
+    """What the automatic option reports for a response status.
+
+    Below 400 ``executed``, 400 to 499 ``failed``, 500 to 599 ``unknown``
+    (1.17.0; ``failed`` before). None for anything that is not a status.
+    """
     klass = status_class_for(status_code)
     if klass is None:
         return None
+    if status_code >= 500:
+        # A server error does not say whether the change was stored (1.17.0).
+        return "unknown"
     return "executed" if status_code < 400 else "failed"
 
 
@@ -429,13 +456,25 @@ def report_outcome(audit_row_id: str, outcome: str, status_class: Optional[str] 
         json={"outcome": outcome, "status_class": status_class},
         timeout=10,
     )
-    if resp.status_code >= 400:
+    if not 200 <= resp.status_code < 300:
         try:
             data = resp.json()
         except Exception:
             data = {}
+        if not isinstance(data, dict):
+            data = {}
         raise AgentAdmitErrorForOutcome(data.get("error_description") or data.get("error") or f"Outcome report failed with HTTP {resp.status_code}")
-    return resp.json()
+    try:
+        receipt = resp.json()
+    except Exception:
+        receipt = None
+    row = receipt.get("outcome_row_id") if isinstance(receipt, dict) else None
+    # The hosted service names the row it stored and repeats the outcome.
+    if not isinstance(row, str) or not row.strip() or receipt.get("outcome") != outcome:
+        raise AgentAdmitErrorForOutcome(
+            f"Outcome report answered HTTP {resp.status_code} with an unreadable receipt; it may have been stored"
+        )
+    return receipt
 
 
 class AgentAdmitErrorForOutcome(Exception):
@@ -455,12 +494,32 @@ def _report_outcome_from_status(audit_row_id: Optional[str], status_code: Option
         logger.error("AgentAdmit outcome report failed: %s", exc)
 
 
+_warned_no_outcome_middleware = False
+
+
 def _mark_outcome_report(request, audit_row_id: Optional[str]) -> None:
+    """Ask ``AgentAdmitMiddleware`` to report this verified call's outcome.
+
+    Rows are kept by id, so two gates that share one verified call report it
+    once.
+    """
+    global _warned_no_outcome_middleware
     if request is None or not audit_row_id:
         return
     try:
-        request.state.agentadmit_report_outcome = True
-        request.state.agentadmit_outcome_audit_row_id = audit_row_id
+        state = request.state
+        if not getattr(state, "agentadmit_outcome_middleware", False) and not _warned_no_outcome_middleware:
+            _warned_no_outcome_middleware = True
+            logger.error(
+                "report_outcome=True has no effect: AgentAdmitMiddleware is not installed, "
+                "so the response status is never seen. Add the middleware or call report_outcome()."
+            )
+        rows = getattr(state, "agentadmit_outcome_audit_row_ids", None)
+        if not isinstance(rows, list):
+            rows = []
+            state.agentadmit_outcome_audit_row_ids = rows
+        if audit_row_id not in rows:
+            rows.append(audit_row_id)
     except Exception:
         return
 
@@ -800,6 +859,97 @@ def get_agentadmit_user(
     )
 
 
+def _serve_later_gates(cache: dict, cache_key: tuple, context: dict) -> None:
+    """Let one verified call answer the later dependencies of the same request.
+
+    A consent-first verification that was granted answers a scope gate that
+    declares the same call (1.17.0); a scope-aware one also answers a generic
+    dependency. Never the other way round, and never for a denied consent.
+    """
+    token, scope_used, _, attestation = cache_key[:4]
+    cache.setdefault((token, scope_used, False) + cache_key[3:], context)
+    if scope_used is not None:
+        cache.setdefault((token, None, False, attestation, None, None, None), context)
+
+
+def _reader_context(request, cache_key: tuple, verified: dict) -> dict:
+    """The one context scope gates and readers get for a consent-first call.
+
+    One per verified call for the whole request, because FastAPI keeps what a
+    dependency returned: a later consent gate updates its verdict in place. The
+    verify answer itself stays as it came, for other consent gates.
+    """
+    readers = getattr(request.state, "_agentadmit_reader_ctx", None)
+    if not isinstance(readers, dict):
+        readers = request.state._agentadmit_reader_ctx = {}
+    return readers.setdefault(cache_key, [dict(verified)])[0]
+
+
+def _follow_reader(request, reader: dict, view: dict) -> dict:
+    """Keep a context built from a reader's at the reader's verdict."""
+    for held in (getattr(getattr(request, "state", None), "_agentadmit_reader_ctx", None) or {}).values():
+        if held[0] is reader:
+            held.append(view)
+    return view
+
+
+def _share_granted_context(request, token: str, scope_used: Optional[str], verified: dict, consent: dict) -> None:
+    """Later scope gates and readers of this verified call see the verdict that
+    decided it: the one the last consent gate went by, the Ledger's included."""
+    state = getattr(request, "state", None)
+    if state is not None:
+        decisions = getattr(state, "_agentadmit_gate_decisions", None)
+        if not isinstance(decisions, dict):
+            decisions = state._agentadmit_gate_decisions = {}
+        decisions[token] = GateDecision.of({**verified, "consent": consent})
+    cache = getattr(getattr(request, "state", None), "_agentadmit_ctx_cache", None)
+    if isinstance(cache, dict):
+        key = (token, scope_used, True, _request_attestation(request), None, None, None)
+        reader = _reader_context(request, key, verified)
+        for held in request.state._agentadmit_reader_ctx[key]:
+            held["consent"] = consent
+        _serve_later_gates(cache, key, reader)
+
+
+class GateDecision(NamedTuple):
+    """What a consent gate settled for the token it let through (1.17.0).
+
+    A scope or presence gate behind it that verifies for itself asks for
+    consent before the scope too, and holds its own answer against this.
+    """
+
+    owner: Optional[str]
+    consent: dict
+
+    @classmethod
+    def of(cls, ctx: dict) -> "GateDecision":
+        """From the caller context a consent gate permitted; the app may edit that one."""
+        return cls(ctx.get("app_user_id"), deepcopy(ctx["consent"]))
+
+    def refusal(self, ctx: dict) -> Optional[dict]:
+        """The 403 body when the gate's own answer refuses consent, else None.
+
+        Raises ValueError when that answer names another data owner, whose
+        consent nobody asked for.
+        """
+        if ctx.get("app_user_id") != self.owner:
+            raise ValueError("Two verify answers for this call name different users")
+        own = ctx.get("consent")
+        if isinstance(own, dict) and own.get("granted") is False:
+            return {"error": "consent_not_granted", "caller_class": "external_agent", "source": own.get("source")}
+        return None
+
+    def verdict(self) -> dict:
+        """The gate's verdict, which may be a scope group's from the Ledger."""
+        return deepcopy(self.consent)
+
+
+def _gate_decision(request, token: str):
+    """What a consent gate earlier in this request settled for this token, or None."""
+    decisions = getattr(getattr(request, "state", None), "_agentadmit_gate_decisions", None)
+    return decisions.get(token) if isinstance(decisions, dict) else None
+
+
 def _authenticate_agent(
     credentials: Optional[HTTPAuthorizationCredentials],
     request: Request = None,
@@ -841,6 +991,10 @@ def _authenticate_agent(
     # Per-request introspection cache: two scope dependencies on one route
     # must not double-verify (and double-bill). Keyed by token.
     action_attestation_id = _request_attestation(request)
+    # Keyed by what is sent: a summary the verify call cuts, or leaves out, is
+    # cut here first, so a custom gate and require_scope share one call.
+    action_summary = (_cap_summary(action_summary) or None) if action_summary else None
+    request_digest = (request_digest or "")[:_DIGEST_MAX] or None
     # ``action_money`` is the tuple already read by ``_read_action_money``
     # (1.17.0); a call with other money never shares a cached verdict.
     cache_key = (token, scope_used, bool(consent_first), action_attestation_id, request_digest, action_summary, _money_cache_key(action_money))
@@ -858,6 +1012,9 @@ def _authenticate_agent(
 
     endpoint, http_method = _request_telemetry(request)
     max_retries = getattr(config, "max_retries", 3)
+    # Behind a consent gate that let this token through, a call that differs
+    # asks for consent before the scope as well (1.17.0).
+    decision = None if consent_first else _gate_decision(request, token)
     try:
         verify_response = _introspect_with_retry(
             url=config.agentadmit_verify_url,
@@ -869,7 +1026,7 @@ def _authenticate_agent(
             scope_used=scope_used,
             endpoint=endpoint,
             method=http_method,
-            consent_first=consent_first,
+            consent_first=consent_first or decision is not None,
             action_attestation_id=action_attestation_id,
             request_digest=request_digest,
             action_summary=action_summary,
@@ -983,12 +1140,25 @@ def _authenticate_agent(
     user = storage.get_user(user_id, config.user_lookup_field) if storage else None
     connection = {"connection_id": connection_id, "scopes": scopes, "agent_label": introspection_data.get("agent_label", "Unknown Agent")}
 
-    context = {"user": user or {"user_id": user_id}, "connection": connection, "scopes": scopes}
+    # ``app_user_id`` (1.17.0): the identifier the hosted service knows the data
+    # owner by, whatever the app's own user record looks like.
+    context = {"user": user or {"user_id": user_id}, "app_user_id": user_id, "connection": connection, "scopes": scopes}
 
     # Consent Ledger verdict rides along when the platform returns it (additive).
     consent = introspection_data.get("consent")
     if isinstance(consent, dict) and isinstance(consent.get("granted"), bool):
         context["consent"] = consent
+
+    if decision is not None:
+        try:
+            refused = decision.refusal(context)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=401, detail={"error": "invalid_token", "error_description": str(exc)},
+            )
+        if refused is not None:
+            raise HTTPException(status_code=403, detail=refused)
+        context["consent"] = decision.verdict()
 
     # Human-presence fact (WebAuthn step-up) rides along when the platform
     # returns it (additive). Same strictness as `active`: verified must be a
@@ -1063,12 +1233,10 @@ def _authenticate_agent(
                 cache = {}
                 request.state._agentadmit_ctx_cache = cache
             cache[cache_key] = context
-            # A scope-aware verification contains everything a later generic
-            # dependency needs. The reverse is not true: a generic verify did
-            # not declare the exercised scope and must never satisfy a later
-            # scope-aware dependency from cache.
-            if scope_used is not None:
-                cache.setdefault((token, None, False), context)
+            if not consent_first:
+                _serve_later_gates(cache, cache_key, context)
+            elif (context.get("consent") or {}).get("granted") is True:
+                _serve_later_gates(cache, cache_key, _reader_context(request, cache_key, context))
         except Exception:
             pass
 
@@ -1139,6 +1307,10 @@ def require_scope(
     link) and accepts the retry that presents the
     ``X-AgentAdmit-Action-Attestation`` header. AgentAdmit does not verify
     the summary against the request; it proves what the human was shown.
+    The callable runs on the event loop, as it has since 1.11.0, so keep it
+    fast; ``action_money`` runs in the threadpool. Neither is called for a
+    request without a bearer token (1.17.0); both are called before the token
+    is verified, so they must not change anything.
 
     ``action_money`` (1.17.0, confirm-each-time routes): the amount, currency
     and payee of THIS action, as a mapping ``{"amount": "50.00", "currency":
@@ -1162,6 +1334,10 @@ def require_scope(
             request: Request = None,
             response: Response = None,
         ) -> dict:
+            if credentials is None:
+                # 1.17.0: no token, so the body is not read and no callback of
+                # the app runs; this raises the HTTP 401.
+                _authenticate_agent(credentials, request=request, scope_used=scope)
             raw = b""
             if request is not None:
                 try:
@@ -1189,10 +1365,12 @@ def require_scope(
                 if not isinstance(summary, str) or not summary.strip():
                     summary = None
                 else:
-                    summary = summary.strip()[:_SUMMARY_MAX]
+                    summary = _cap_summary(summary.strip())
             # Read once, before verify; a failure is HTTP 500 and verify is
-            # not called (1.17.0).
-            money = _read_action_money(
+            # not called (1.17.0). In the threadpool, as FastAPI runs any sync
+            # function of the app: a slow lookup does not block the event loop.
+            money = await run_in_threadpool(
+                _read_action_money,
                 action_money, None, request, request is not None,
                 body_parser=lambda: _parse_json_body(raw),
             )
@@ -1364,7 +1542,7 @@ def get_current_user_or_agent(
     if token.startswith(config.token_prefix_access):
         # AgentAdmit path (endpoint/method telemetry; no single scope known here)
         agent_ctx = _authenticate_agent(credentials, request=request)
-        return {"auth_type": "agent", **agent_ctx}
+        return _follow_reader(request, agent_ctx, {"auth_type": "agent", **agent_ctx})
     else:
         # Regular user path — delegate to app's verifier
         if _verify_user_token is None:

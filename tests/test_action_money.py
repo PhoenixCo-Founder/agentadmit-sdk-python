@@ -326,8 +326,101 @@ def test_invalid_fields_is_a_typed_500_not_401_or_502(hosted):
     assert r.status_code == 500
     detail = r.json()["detail"]
     assert detail["error"] == "server_error"
-    assert "action_amount" in detail["error_description"]
+    # Fixed words and the field name; the hosted free text stays with the app.
+    assert detail["error_description"] == "The authorization service refused action field(s) action_amount"
     assert client.handled == []
+
+
+@pytest.mark.parametrize("given, expected", [
+    ("a" * 199 + "\U0001F600z", "a" * 199),
+    ("a" * 198 + "\U0001F600z", "a" * 198 + "\U0001F600"),
+    ("\U0001F600" * 150, "\U0001F600" * 100),
+    ("\u00e9" * 201, "\u00e9" * 200),
+    ("a" * 199 + " next", "a" * 199),
+    ("  Pay invoice 1042  ", "Pay invoice 1042"),
+])
+def test_the_summary_is_cut_between_characters_in_utf16_units(hosted, given, expected):
+    client = _client(action_summary=lambda body, request: given)
+    assert _post(client).status_code == 200
+    assert hosted["bodies"][-1]["action_summary"] == expected
+    assert auth_mod._cap_summary(expected) == expected
+
+
+def test_a_direct_caller_gets_the_same_cut(hosted):
+    auth_mod._introspect_with_retry(
+        "https://agentadmit.example/api/v1/verify", "ag_at_x", "app_test", "aa_test_key",
+        action_summary="\U0001F600" * 150,
+    )
+    assert hosted["bodies"][-1]["action_summary"] == "\U0001F600" * 100
+
+
+def test_no_token_means_no_callback_and_no_body_read(hosted):
+    called = []
+    client = _client(
+        action_summary=lambda body, request: called.append("summary") or "Pay",
+        action_money=lambda body, request: called.append("money") or USD,
+    )
+    r = client.post("/api/payments", json={"amount": "50.00"})
+    assert r.status_code == 401
+    assert r.json()["detail"]["error"] == "invalid_token"
+    assert called == []
+    assert hosted["bodies"] == []
+
+
+def test_fastapi_answers_malformed_json_for_a_declared_body_before_any_gate(hosted):
+    from pydantic import create_model
+
+    app = FastAPI()
+    gate = auth_mod.require_scope("write:payments", action_summary=lambda body, request: "Pay")
+    model = create_model("PaymentIn", amount=(str, ...))
+
+    @app.post("/api/payments")
+    def pay(payload: model, ctx=Depends(gate)):
+        return {}
+
+    r = TestClient(app).post("/api/payments", content="{", headers={"Content-Type": "application/json"})
+    assert r.status_code == 422
+    r = TestClient(app).post("/api/payments", json={"amount": "50.00"})
+    assert r.status_code == 401
+    assert hosted["bodies"] == []
+
+
+def test_without_a_token_the_dependency_never_asks_for_the_body(hosted):
+    import asyncio
+    import inspect
+    from types import SimpleNamespace
+
+    reads = []
+
+    async def body():
+        reads.append(1)
+        return b"{}"
+
+    _client(action_summary=lambda body, request: "Pay")  # loads the config
+    dependency = auth_mod.require_scope("write:payments", action_summary=lambda body, request: "Pay")
+    request = SimpleNamespace(state=SimpleNamespace(), headers={}, url=SimpleNamespace(path="/x"), method="POST", body=body)
+    with pytest.raises(auth_mod.HTTPException) as refused:
+        result = dependency(request=request, credentials=None)
+        if inspect.isawaitable(result):
+            asyncio.run(result)
+    assert (refused.value.status_code, reads) == (401, [])
+
+
+def test_the_money_callable_runs_off_the_event_loop(hosted):
+    import asyncio
+
+    seen = []
+
+    def money(body, request):
+        try:
+            asyncio.get_running_loop()
+            seen.append("on the event loop")
+        except RuntimeError:
+            seen.append("in a worker thread")
+        return USD
+
+    assert _post(_client(action_money=money)).status_code == 200
+    assert seen == ["in a worker thread"]
 
 
 def test_invalid_fields_error_carries_the_fields():
