@@ -602,8 +602,8 @@ How a call flows:
    to the user.
 3. The user confirms on AgentAdmit's hosted page with their passkey. The
    signature commits to the scope, method, endpoint, request digest, and the
-   summary they saw. Only a user-verified ceremony produces an attestation; the
-   agent cannot complete it.
+   summary they saw. Only a signature from a passkey already on file for that
+   user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header
    `X-AgentAdmit-Action-Attestation: <action_session_id>`. The SDK forwards it,
    the hosted service consumes the attestation once (exact action only), and
@@ -992,6 +992,8 @@ Monitor suspicious agent activity with the AgentAdmit alerts API. Six alert type
 - `new_scope_usage` - agent using a scope for the first time
 - `revoked_connection_attempt` - revoked connection trying to authenticate
 
+The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
+
 ### Configure Alert Thresholds
 
 ```python
@@ -1001,14 +1003,15 @@ result = configure_alerts(
     app_id="app_abc123",
     alert_type="volume_spike",
     enabled=True,
-    threshold_value=100,
-    threshold_window_minutes=5,
+    threshold_value=3,
+    threshold_window_minutes=60,
     kill_switch_enabled=True,
-    kill_switch_threshold_value=500,
-    kill_switch_threshold_window_minutes=10,
+    kill_switch_threshold_value=10,
 )
 # {"ok": True, "config": {...}}
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average, 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` never revokes. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 

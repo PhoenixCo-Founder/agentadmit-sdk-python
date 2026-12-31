@@ -11,8 +11,8 @@ Usage:
         app_id="app_abc123",
         alert_type="volume_spike",
         enabled=True,
-        threshold_value=100,
-        threshold_window_minutes=5,
+        threshold_value=3,  # three times the connection's 7-day average
+        threshold_window_minutes=60,
     )
 
     # List alert events
