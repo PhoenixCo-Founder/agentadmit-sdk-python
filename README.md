@@ -602,7 +602,7 @@ How a call flows:
    to the user.
 3. The user confirms on AgentAdmit's hosted page with their passkey. The
    signature commits to the scope, method, endpoint, request digest, and the
-   summary they saw. Only a signature from a passkey already on file for that
+   summary as sent. Only a signature from a passkey already on file for that
    user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header
    `X-AgentAdmit-Action-Attestation: <action_session_id>`. The SDK forwards it,
@@ -640,10 +640,13 @@ forward the attestation header automatically.
 Notes:
 
 - The summary is yours. AgentAdmit shows it as the headline of the confirmation
-  page and commits to the text shown; it does not verify the description
+  page and the signature commits to it as sent; it does not verify the description
   against the request.
-- A confirmation covers exactly one call. A retry with a different body, route,
-  method, or summary is refused again with `attestation_status: "action_mismatch"`.
+- A confirmation covers exactly one call. A retry with a different route, method,
+  summary or, when a request digest was sent, body is refused again with
+  `attestation_status: "action_mismatch"`. Without a digest the body is
+  not part of what was confirmed. The SDK
+  sends the digest when the route has an `action_summary` or `action_money`.
 - Flask and Django raise `ConfirmationRequiredError` (a `VerifyRefusedError`
   subclass, so existing handlers still see a 403): `.confirmation` is the typed
   ceremony block, `.attestation_status` explains a rejected attestation, and
