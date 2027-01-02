@@ -1306,7 +1306,9 @@ def require_scope(
     ``confirmation_required`` (403 to the agent, carrying the confirmation
     link) and accepts the retry that presents the
     ``X-AgentAdmit-Action-Attestation`` header. AgentAdmit does not verify
-    the summary against the request; it proves what the human was shown.
+    the summary against the request; the signature commits to the text as
+    sent: trimmed, at most 200 UTF-16 code units, and left out when the
+    callable raises.
     The callable runs on the event loop, as it has since 1.11.0, so keep it
     fast; ``action_money`` runs in the threadpool. Neither is called for a
     request without a bearer token (1.17.0); both are called before the token

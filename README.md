@@ -602,8 +602,8 @@ How a call flows:
    to the user.
 3. The user confirms on AgentAdmit's hosted page with their passkey. The
    signature commits to the scope, method, endpoint, request digest, and the
-   summary they saw. Only a user-verified ceremony produces an attestation; the
-   agent cannot complete it.
+   summary as sent. Only a signature from a passkey already on file for that
+   user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header
    `X-AgentAdmit-Action-Attestation: <action_session_id>`. The SDK forwards it,
    the hosted service consumes the attestation once (exact action only), and
@@ -640,10 +640,15 @@ forward the attestation header automatically.
 Notes:
 
 - The summary is yours. AgentAdmit shows it as the headline of the confirmation
-  page and commits to the text shown; it does not verify the description
+  page and the signature commits to it as sent; it does not verify the description
   against the request.
-- A confirmation covers exactly one call. A retry with a different body, route,
-  method, or summary is refused again with `attestation_status: "action_mismatch"`.
+- A confirmation covers exactly one call. A retry whose route, method, summary
+  or body digest differs, as sent, is refused again with
+  `attestation_status: "action_mismatch"`. A call that sent no digest is
+  confirmed without its body. `require_scope` sends
+  the digest of a non-empty body it can read, on a route with `action_summary`
+  or `action_money`; a gate of your own passes `request_digest` on both calls
+  (`request_digest_for(raw_body)`).
 - Flask and Django raise `ConfirmationRequiredError` (a `VerifyRefusedError`
   subclass, so existing handlers still see a 403): `.confirmation` is the typed
   ceremony block, `.attestation_status` explains a rejected attestation, and
@@ -992,6 +997,8 @@ Monitor suspicious agent activity with the AgentAdmit alerts API. Six alert type
 - `new_scope_usage` - agent using a scope for the first time
 - `revoked_connection_attempt` - revoked connection trying to authenticate
 
+The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
+
 ### Configure Alert Thresholds
 
 ```python
@@ -1001,14 +1008,17 @@ result = configure_alerts(
     app_id="app_abc123",
     alert_type="volume_spike",
     enabled=True,
-    threshold_value=100,
-    threshold_window_minutes=5,
+    threshold_value=3,
+    threshold_window_minutes=60,
     kill_switch_enabled=True,
-    kill_switch_threshold_value=500,
-    kill_switch_threshold_window_minutes=10,
+    kill_switch_threshold_value=10,
 )
 # {"ok": True, "config": {...}}
+if not result.get("ok"):
+    ...  # not confirmed: result says why; get_alert_config() shows what is in effect
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average (and at least 10 calls in the window), 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` revokes nothing. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app, like this example, take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Alert Events
 

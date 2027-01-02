@@ -11,8 +11,8 @@ Usage:
         app_id="app_abc123",
         alert_type="volume_spike",
         enabled=True,
-        threshold_value=100,
-        threshold_window_minutes=5,
+        threshold_value=3,  # three times the connection's 7-day average
+        threshold_window_minutes=60,
     )
 
     # List alert events
@@ -58,19 +58,25 @@ def configure_alerts(
             burst_pattern, stale_reactivation, new_scope_usage, revoked_connection_attempt.
         connection_id: Optional — scope the config to a specific connection.
         enabled: Whether this alert type is enabled.
-        threshold_value: Alert fires when event count exceeds this value.
+        threshold_value: For volume_spike a multiple of the connection's own 7-day
+            average (3 = three times), with at least 10 calls in the window; for
+            failed_scope_attempts a count.
         threshold_window_minutes: Time window for threshold evaluation (minutes).
         threshold_rate_per_minute: Alert fires when rate exceeds this value per minute.
         stale_days: Days of inactivity before a stale_reactivation alert fires.
-        kill_switch_enabled: If True, automatically revoke the connection when threshold is hit.
-        kill_switch_threshold_value: Threshold for automatic kill switch activation.
+        kill_switch_enabled: If True, revoke the connection automatically at
+            kill_switch_threshold_value. Without that value nothing is revoked.
+        kill_switch_threshold_value: Threshold for the automatic revoke, in the same
+            unit as the alert it belongs to.
         kill_switch_threshold_window_minutes: Time window for kill switch threshold (minutes).
 
     Returns:
-        dict: { "ok": True, "config": {...} }
+        dict: { "ok": True, "config": {...} }, or the hosted service's refusal,
+        for example { "error": "weakening_requires_human", ... }. A refusal is
+        returned, not raised: check result.get("ok").
 
     Raises:
-        fastapi.HTTPException: If the hosted service returns an error.
+        fastapi.HTTPException: 502 if the hosted service cannot be reached.
     """
     body: dict = {"app_id": app_id, "alert_type": alert_type}
     if connection_id is not None:
